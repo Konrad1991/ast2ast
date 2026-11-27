@@ -49,6 +49,9 @@ inline auto determine_type_binary_op() {
     return Logical{};
   } else if constexpr (IS<BTrait, RangeTrait>) {
     return L{};
+  } else if constexpr (IsDoubleResultTrait<BTrait>) {
+    using value_type = common_type_t<decltype(determine_type_binary_op<L, R, PlusTrait>()), Double>;
+    return value_type{};
   } else if constexpr (IsArray<L> && IsArray<R>) {
     using value_type = common_type_t<typename L::value_type, typename R::value_type>;
     return value_type{};
@@ -286,6 +289,30 @@ requires (IsArray<std::decay_t<L>> || IsArray<std::decay_t<R>>)
 inline auto power(L &&l, R &&r) {
   return create_bin_vec<L, R, PowTrait>(
     std::forward<L>(l), std::forward<R>(r));
+}
+
+template <typename L, typename R>
+requires (IsArray<std::decay_t<L>> || IsArray<std::decay_t<R>>)
+inline auto beta_function(L &&l, R &&r) {
+  return create_bin_vec<L, R, BetaTrait>(std::forward<L>(l), std::forward<R>(r));
+}
+
+template <typename L, typename R>
+requires (IsArray<std::decay_t<L>> || IsArray<std::decay_t<R>>)
+inline auto lbeta_function(L &&l, R &&r) {
+  return create_bin_vec<L, R, LogBetaTrait>(std::forward<L>(l), std::forward<R>(r));
+}
+
+template <typename L, typename R>
+requires (IsArray<std::decay_t<L>> || IsArray<std::decay_t<R>>)
+inline auto choose_function(L &&l, R &&r) {
+  return create_bin_vec<L, R, ChooseTrait>(std::forward<L>(l), std::forward<R>(r));
+}
+
+template <typename L, typename R>
+requires (IsArray<std::decay_t<L>> || IsArray<std::decay_t<R>>)
+inline auto lchoose_function(L &&l, R &&r) {
+  return create_bin_vec<L, R, LogChooseTrait>(std::forward<L>(l), std::forward<R>(r));
 }
 
 template <typename L, typename R>

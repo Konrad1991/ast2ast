@@ -1,6 +1,8 @@
 #ifndef SCALARS_ETR_H
 #define SCALARS_ETR_H
 
+#include "../Random/nmath/special.hpp"
+
 namespace etr {
 
 /*
@@ -19,6 +21,7 @@ enum class ROp : uint8_t {
   Add, Sub, Mul, Div, Neg,
   Sin, Cos, Tan, Asin, Acos, Atan, Sinh, Cosh, Tanh,
   Exp, Log, Log10, Sqrt, Pow, Abs,
+  Lgamma, Digamma, Trigamma, Log1p, Expm1,
   // A MatMul produces M*N output cells. We push M*N consecutive tape nodes
   // so downstream ops can reference any cell by tape id. The FIRST node is
   // tagged MatMul and carries the whole block's backward pass; the other
@@ -156,6 +159,11 @@ struct ReverseTape {
       case ROp::Log10: outv = std::log10(x); break;
       case ROp::Sqrt:  outv = std::sqrt(x); break;
       case ROp::Abs:   outv = std::abs(x); break;
+      case ROp::Lgamma:   outv = nmath::log_gamma(x); break;
+      case ROp::Digamma:  outv = nmath::digamma_function(x); break;
+      case ROp::Trigamma: outv = nmath::trigamma_function(x); break;
+      case ROp::Log1p:    outv = std::log1p(x); break;
+      case ROp::Expm1:    outv = std::expm1(x); break;
       default:
         ass<"push_unary: unsupported op">(false);
     }
@@ -738,6 +746,29 @@ struct ReverseTape {
           adj[static_cast<std::size_t>(ai)] += w * (x >= 0.0 ? 1.0 : -1.0);
           break;
         }
+        case ROp::Lgamma: {
+          const double x = val[static_cast<std::size_t>(ai)];
+          adj[static_cast<std::size_t>(ai)] += w * nmath::digamma_function(x);
+          break;
+        }
+        case ROp::Digamma: {
+          const double x = val[static_cast<std::size_t>(ai)];
+          adj[static_cast<std::size_t>(ai)] += w * nmath::trigamma_function(x);
+          break;
+        }
+        case ROp::Trigamma: {
+          const double x = val[static_cast<std::size_t>(ai)];
+          adj[static_cast<std::size_t>(ai)] += w * nmath::polygamma_function(x, 2);
+          break;
+        }
+        case ROp::Log1p: {
+          const double x = val[static_cast<std::size_t>(ai)];
+          adj[static_cast<std::size_t>(ai)] += w * (1.0 / (1.0 + x));
+          break;
+        }
+        case ROp::Expm1:
+          adj[static_cast<std::size_t>(ai)] += w * (val[ii] + 1.0);
+          break;
         case ROp::Pow: {
           const double x = val[ai];
           const double y = val[bi];
@@ -3187,6 +3218,197 @@ inline IntegerRef::IntegerRef(int*    v) : p_val(v) {}
 inline DoubleRef ::DoubleRef (double* v) : p_val(v) {}
 inline DualRef   ::DualRef   (double* v, double* d) : p_val(v), p_dot(d) {}
 
+/*
+-----------------------------------------------------------------------------------------------------------
+Special functions (R's nmath)
+- lgamma, digamma, trigamma, log1p, expm1: tape ops
+- gamma, beta, lbeta, choose, lchoose: value from nmath, derivatives from an AD expression
+-----------------------------------------------------------------------------------------------------------
+*/
+namespace special_internally {
+
+inline double unary_value(ROp op, double x) {
+  switch (op) {
+    case ROp::Lgamma:   return nmath::log_gamma(x);
+    case ROp::Digamma:  return nmath::digamma_function(x);
+    case ROp::Trigamma: return nmath::trigamma_function(x);
+    case ROp::Log1p:    return std::log1p(x);
+    case ROp::Expm1:    return std::expm1(x);
+    default:
+      ass<"special function: unsupported op">(false);
+      return 0.0;
+  }
+}
+
+inline double unary_derivative(ROp op, double x, double y) {
+  switch (op) {
+    case ROp::Lgamma:   return nmath::digamma_function(x);
+    case ROp::Digamma:  return nmath::trigamma_function(x);
+    case ROp::Trigamma: return nmath::polygamma_function(x, 2);
+    case ROp::Log1p:    return 1.0 / (1.0 + x);
+    case ROp::Expm1:    return y + 1.0;
+    default:
+      ass<"special function: unsupported op">(false);
+      return 0.0;
+  }
+}
+
+template <ROp op, typename O> inline auto unary(const O& o) {
+  const auto s = get_scalar_val(o);
+  using S = Decayed<decltype(s)>;
+  if constexpr (IS<S, ReverseDouble>) {
+    return s.unary_(op);
+  } else if constexpr (IS<S, Dual>) {
+    const double v = unary_value(op, s.val);
+    if (!std::isfinite(v)) return dual_nonfinite(v);
+    return Dual(v, unary_derivative(op, s.val, v) * s.dot);
+  } else {
+    if (s.isNA()) return Double::NA();
+    return Double(unary_value(op, static_cast<double>(s.val)));
+  }
+}
+
+template <typename O> using ValueType = Decayed<decltype(get_scalar_val(std::declval<O>()))>;
+
+template <typename A, typename B>
+using ResultType = common_type_t<common_type_t<ValueType<A>, ValueType<B>>, Double>;
+
+// value + (expression - value of expression) is exactly value, with the derivatives of expression
+template <typename T> inline T add_derivatives(double value, const T& expression) {
+  const double expression_value = get_val(expression);
+  if (!std::isfinite(value) || !std::isfinite(expression_value)) return T(value);
+  return T(value) + (expression - T(expression_value));
+}
+
+// value * exp(L - value of L) is exactly value; first and second derivatives as value * exp(L)
+template <typename T> inline T scale_derivatives(double value, const T& log_expression) {
+  const double log_value = get_val(log_expression);
+  if (!std::isfinite(value) || !std::isfinite(log_value) || value == 0.0) return T(value);
+  return T(value) * (log_expression - T(log_value)).exp();
+}
+
+} // namespace special_internally
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto lgamma(const O& o) { return special_internally::unary<ROp::Lgamma>(o); }
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto digamma_function(const O& o) { return special_internally::unary<ROp::Digamma>(o); }
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto trigamma_function(const O& o) { return special_internally::unary<ROp::Trigamma>(o); }
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto log1p(const O& o) { return special_internally::unary<ROp::Log1p>(o); }
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto expm1(const O& o) { return special_internally::unary<ROp::Expm1>(o); }
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto gamma(const O& o) {
+  const auto s = get_scalar_val(o);
+  using T = common_type_t<Decayed<decltype(s)>, Double>;
+  if (s.isNA()) return T::NA();
+  const double value = nmath::gamma_function(static_cast<double>(get_val(s)));
+  if constexpr (IS<T, Double>) {
+    return Double(value);
+  } else {
+    return special_internally::scale_derivatives(value, lgamma(T(s)));
+  }
+}
+
+// R: lfactorial(x) = lgamma(x + 1), factorial(x) = gamma(x + 1)
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto lfactorial(const O& o) {
+  using T = common_type_t<special_internally::ValueType<O>, Double>;
+  return lgamma(T(get_scalar_val(o)) + T(1.0));
+}
+
+template <typename O> requires (!IsArray<O> && IsScalarOrScalarRef<O>)
+inline auto factorial(const O& o) {
+  using T = common_type_t<special_internally::ValueType<O>, Double>;
+  return gamma(T(get_scalar_val(o)) + T(1.0));
+}
+
+template <typename A, typename B>
+requires (!IsArray<A> && !IsArray<B> && IsScalarOrScalarRef<A> && IsScalarOrScalarRef<B>)
+inline auto lbeta_function(const A& a, const B& b) {
+  using T = special_internally::ResultType<A, B>;
+  const auto av = get_scalar_val(a);
+  const auto bv = get_scalar_val(b);
+  if (av.isNA() || bv.isNA()) return T::NA();
+  const double value = nmath::log_beta(static_cast<double>(get_val(av)), static_cast<double>(get_val(bv)));
+  if constexpr (IS<T, Double>) {
+    return Double(value);
+  } else {
+    const T ta(av), tb(bv);
+    return special_internally::add_derivatives(value, lgamma(ta) + lgamma(tb) - lgamma(ta + tb));
+  }
+}
+
+template <typename A, typename B>
+requires (!IsArray<A> && !IsArray<B> && IsScalarOrScalarRef<A> && IsScalarOrScalarRef<B>)
+inline auto beta_function(const A& a, const B& b) {
+  using T = special_internally::ResultType<A, B>;
+  const auto av = get_scalar_val(a);
+  const auto bv = get_scalar_val(b);
+  if (av.isNA() || bv.isNA()) return T::NA();
+  const double value = nmath::beta_function(static_cast<double>(get_val(av)), static_cast<double>(get_val(bv)));
+  if constexpr (IS<T, Double>) {
+    return Double(value);
+  } else {
+    const T ta(av), tb(bv);
+    return special_internally::scale_derivatives(value, lgamma(ta) + lgamma(tb) - lgamma(ta + tb));
+  }
+}
+
+// k is rounded like in R, so there is no derivative with respect to k
+template <typename N, typename K>
+requires (!IsArray<N> && !IsArray<K> && IsScalarOrScalarRef<N> && IsScalarOrScalarRef<K>)
+inline auto lchoose_function(const N& n, const K& k) {
+  using T = special_internally::ResultType<N, K>;
+  const auto nv = get_scalar_val(n);
+  const auto kv = get_scalar_val(k);
+  if (nv.isNA() || kv.isNA()) return T::NA();
+  const double k_value = static_cast<double>(get_val(kv));
+  const double value = nmath::log_binomial_coefficient(static_cast<double>(get_val(nv)), k_value);
+  if constexpr (IS<T, Double>) {
+    return Double(value);
+  } else {
+    const double k_rounded = nmath::force_integer(k_value);
+    const T tn(nv);
+    if (!(k_rounded >= 1)) return T(value);
+    if (k_rounded == 1) return special_internally::add_derivatives(value, abs(tn).log());
+    return special_internally::add_derivatives(value, lgamma(tn + T(1.0)) - lgamma(tn + T(1.0 - k_rounded)));
+  }
+}
+
+template <typename N, typename K>
+requires (!IsArray<N> && !IsArray<K> && IsScalarOrScalarRef<N> && IsScalarOrScalarRef<K>)
+inline auto choose_function(const N& n, const K& k) {
+  using T = special_internally::ResultType<N, K>;
+  const auto nv = get_scalar_val(n);
+  const auto kv = get_scalar_val(k);
+  if (nv.isNA() || kv.isNA()) return T::NA();
+  const double k_value = static_cast<double>(get_val(kv));
+  const double value = nmath::binomial_coefficient(static_cast<double>(get_val(nv)), k_value);
+  if constexpr (IS<T, Double>) {
+    return Double(value);
+  } else {
+    const double k_rounded = nmath::force_integer(k_value);
+    const T tn(nv);
+    if (!(k_rounded >= 1)) return T(value);
+    // NOTE: the product is a polynomial in n, so its derivative is also right where choose is 0
+    if (k_rounded < 30) {
+      T product = tn;
+      for (int j = 2; j <= static_cast<int>(k_rounded); j++) {
+        product = product * ((tn + T(1.0 - j)) / T(static_cast<double>(j)));
+      }
+      return special_internally::add_derivatives(value, product);
+    }
+    return special_internally::scale_derivatives(value, lgamma(tn + T(1.0)) - lgamma(tn + T(1.0 - k_rounded)));
+  }
+}
 
 } // namespace etr
 

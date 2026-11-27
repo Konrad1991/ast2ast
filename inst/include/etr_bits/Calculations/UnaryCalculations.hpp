@@ -169,6 +169,54 @@ inline auto log(T&& obj) { // LogTrait
 }
 
 template <typename T> requires IsArray<Decayed<T>>
+inline auto lgamma(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, LogGammaTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto gamma(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, GammaTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto digamma_function(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, DigammaTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto trigamma_function(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, TrigammaTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto lfactorial(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, LogFactorialTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto factorial(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, FactorialTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto log1p(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, Log1pTrait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
+inline auto expm1(T&& obj) {
+  using I = std::decay_t<decltype(obj.d)>;
+  return create_unary<T, I, Expm1Trait>(std::forward<T>(obj));
+}
+
+template <typename T> requires IsArray<Decayed<T>>
 inline auto sqrt(T&& obj) {
   using I = std::decay_t<decltype(obj.d)>;
   return create_unary<T, I, SquareRootTrait>(std::forward<T>(obj));

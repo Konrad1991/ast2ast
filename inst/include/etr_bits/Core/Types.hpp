@@ -609,6 +609,32 @@ struct PowTrait {
     return pow(l, r);
   }
 };
+struct BetaTrait {
+  template <typename L, typename R>
+  static inline auto f(const L& l, const R& r) {
+    return beta_function(l, r);
+  }
+};
+struct LogBetaTrait {
+  template <typename L, typename R>
+  static inline auto f(const L& l, const R& r) {
+    return lbeta_function(l, r);
+  }
+};
+struct ChooseTrait {
+  template <typename L, typename R>
+  static inline auto f(const L& l, const R& r) {
+    return choose_function(l, r);
+  }
+};
+struct LogChooseTrait {
+  template <typename L, typename R>
+  static inline auto f(const L& l, const R& r) {
+    return lchoose_function(l, r);
+  }
+};
+template <typename T> concept IsDoubleResultTrait =
+  IS<T, BetaTrait> || IS<T, LogBetaTrait> || IS<T, ChooseTrait> || IS<T, LogChooseTrait>;
 struct ModTrait {
   template <typename L, typename R>
   static inline auto f(const L& l, const R& r) {
@@ -701,6 +727,30 @@ struct ExpTrait {
 };
 struct LogTrait {
   template <typename L> static inline auto f(L a) { return log(a); }
+};
+struct LogGammaTrait {
+  template <typename L> static inline auto f(L a) { return lgamma(a); }
+};
+struct GammaTrait {
+  template <typename L> static inline auto f(L a) { return gamma(a); }
+};
+struct DigammaTrait {
+  template <typename L> static inline auto f(L a) { return digamma_function(a); }
+};
+struct TrigammaTrait {
+  template <typename L> static inline auto f(L a) { return trigamma_function(a); }
+};
+struct LogFactorialTrait {
+  template <typename L> static inline auto f(L a) { return lfactorial(a); }
+};
+struct FactorialTrait {
+  template <typename L> static inline auto f(L a) { return factorial(a); }
+};
+struct Log1pTrait {
+  template <typename L> static inline auto f(L a) { return log1p(a); }
+};
+struct Expm1Trait {
+  template <typename L> static inline auto f(L a) { return expm1(a); }
 };
 struct SquareRootTrait {
   template <typename L> static inline auto f(L a) { return sqrt(a); }
@@ -820,6 +870,14 @@ IS<typename ReRef<T>::type::Trait, ATangensTrait> ||
 IS<typename ReRef<T>::type::Trait, TangensHTrait> ||
 IS<typename ReRef<T>::type::Trait, ExpTrait> ||
 IS<typename ReRef<T>::type::Trait, LogTrait> ||
+IS<typename ReRef<T>::type::Trait, LogGammaTrait> ||
+IS<typename ReRef<T>::type::Trait, GammaTrait> ||
+IS<typename ReRef<T>::type::Trait, DigammaTrait> ||
+IS<typename ReRef<T>::type::Trait, TrigammaTrait> ||
+IS<typename ReRef<T>::type::Trait, LogFactorialTrait> ||
+IS<typename ReRef<T>::type::Trait, FactorialTrait> ||
+IS<typename ReRef<T>::type::Trait, Log1pTrait> ||
+IS<typename ReRef<T>::type::Trait, Expm1Trait> ||
 IS<typename ReRef<T>::type::Trait, SquareRootTrait> ||
 IS<typename ReRef<T>::type::Trait, MinusUnaryTrait> ||
 IS<typename ReRef<T>::type::Trait, NotUnaryTrait> ||
@@ -832,6 +890,10 @@ IS<typename ReRef<T>::type::Trait, MinusTrait> ||
 IS<typename ReRef<T>::type::Trait, TimesTrait> ||
 IS<typename ReRef<T>::type::Trait, DivideTrait> ||
 IS<typename ReRef<T>::type::Trait, PowTrait> ||
+IS<typename ReRef<T>::type::Trait, BetaTrait> ||
+IS<typename ReRef<T>::type::Trait, LogBetaTrait> ||
+IS<typename ReRef<T>::type::Trait, ChooseTrait> ||
+IS<typename ReRef<T>::type::Trait, LogChooseTrait> ||
 IS<typename ReRef<T>::type::Trait, ModTrait> ||
 IS<typename ReRef<T>::type::Trait, IDivTrait> ||
 IS<typename ReRef<T>::type::Trait, RangeTrait> ||

@@ -15,6 +15,9 @@ r_arg_names <- list(
   "sin" = "x", "asin" = "x", "sinh" = "x", "cos" = "x", "acos" = "x", "cosh" = "x",
   "tan" = "x", "atan" = "x", "tanh" = "x", "log" = "x", "sqrt" = "x", "abs" = "x",
   "sign" = "x", "exp" = "x", "floor" = "x", "ceiling" = "x", "trunc" = "x", "round" = "x",
+  "lgamma" = "x", "gamma" = "x", "digamma" = "x", "trigamma" = "x",
+  "lfactorial" = "x", "factorial" = "x", "log1p" = "x", "expm1" = "x", "logsumexp" = "x",
+  "beta" = c("a", "b"), "lbeta" = c("a", "b"), "choose" = c("n", "k"), "lchoose" = c("n", "k"),
   "length" = "x", "dim" = "x", "nrow" = "x", "ncol" = "x",
   "is.na" = "x", "is.nan" = "x", "is.infinite" = "x", "is.finite" = "x",
   "as.numeric" = "x", "as.integer" = "x", "as.logical" = "x",
@@ -800,7 +803,7 @@ infer_binary_math <- function(node, vars_list, info_env, function_registry) {
   r_type <- strip_range(right_type)$clone(deep = TRUE)
   if (l_type$get_base_type() == "logical") l_type$set_base_type("integer")
   if (r_type$get_base_type() == "logical") r_type$set_base_type("integer")
-  if (node$operator %in% c("/", "^")) {
+  if (node$operator %in% c("/", "^", "beta", "lbeta", "choose", "lchoose")) {
     l_type$set_base_type("double")
     r_type$set_base_type("double")
   }
@@ -1302,6 +1305,44 @@ function_registry_global$add(
   check_fct = mock,
   group = "unary_node", cpp_name = "etr::exp"
 )
+# special functions of R's nmath; unary ones as in R's ?Special
+special_unary_functions <- list(
+  lgamma = c("etr::lgamma", "lgamma(x)\nNatural logarithm of the absolute value of the gamma function, like R's lgamma."),
+  gamma = c("etr::gamma", "gamma(x)\nGamma function, like R's gamma."),
+  digamma = c("etr::digamma_function", "digamma(x)\nFirst derivative of lgamma, like R's digamma."),
+  trigamma = c("etr::trigamma_function", "trigamma(x)\nSecond derivative of lgamma, like R's trigamma."),
+  lfactorial = c("etr::lfactorial", "lfactorial(x)\nlgamma(x + 1), like R's lfactorial."),
+  factorial = c("etr::factorial", "factorial(x)\ngamma(x + 1), like R's factorial."),
+  log1p = c("etr::log1p", "log1p(x)\nlog(1 + x), accurate also for small x."),
+  expm1 = c("etr::expm1", "expm1(x)\nexp(x) - 1, accurate also for small x.")
+)
+for (special_name in names(special_unary_functions)) {
+  function_registry_global$add(
+    name = special_name, num_args = 1, arg_names = NA,
+    docu = special_unary_functions[[special_name]][[2L]],
+    infer_fct = infer_unary_math,
+    check_fct = mock,
+    group = "unary_node", cpp_name = special_unary_functions[[special_name]][[1L]]
+  )
+}
+special_binary_functions <- list(
+  beta = c("etr::beta_function", "beta(a, b)\nBeta function, like R's beta."),
+  lbeta = c("etr::lbeta_function", "lbeta(a, b)\nNatural logarithm of the beta function, like R's lbeta."),
+  choose = c("etr::choose_function",
+             "choose(n, k)\nBinomial coefficient, like R's choose. k is rounded, so there is no derivative w.r.t. k."),
+  lchoose = c("etr::lchoose_function",
+              "lchoose(n, k)\nlog(abs(choose(n, k))), like R's lchoose. k is rounded, so there is no derivative w.r.t. k.")
+)
+for (special_name in names(special_binary_functions)) {
+  function_registry_global$add(
+    name = special_name, num_args = 2, arg_names = c(NA, NA),
+    docu = special_binary_functions[[special_name]][[2L]],
+    infer_fct = infer_binary_math,
+    check_fct = mock,
+    group = "binary_node", cpp_name = special_binary_functions[[special_name]][[1L]]
+  )
+}
+rm(special_name)
 function_registry_global$add(
   name = "^", num_args = 2, arg_names = c(NA, NA),
   infer_fct = infer_binary_math,
@@ -2720,21 +2761,40 @@ function_registry_global$add(
   check_fct = mock,
   group = "function_node", cpp_name = "etr::sample_int", deriv_possible = TRUE
 )
-# dnorm / dunif: recycled like R; scalar if all three numbers are scalars
-infer_density <- function(node, vars_list, info_env, function_registry, fname, kinds) {
+# d*/p*/q*: recycled like R; scalar if all given numbers are scalars.
+# A default NA marks a missing argument (see is_missing_default).
+infer_density <- function(node, vars_list, info_env, function_registry, fname, kinds, flags = "log",
+                          exclusive = NULL, one_required = FALSE, unsupported = NULL) {
   all_types <- lapply(node$args, function(arg) {
     infer(arg, vars_list, info_env, function_registry)
   })
   for (t in all_types) if (is.character(t)) return(t)
-  for (i in 1:3) {
+  missing <- vapply(node$args[seq_along(kinds)], is_missing_default, logical(1L))
+  names(missing) <- kinds
+  for (u in unsupported) {
+    if (!missing[[u]]) return(sprintf("%s: %s is not supported yet", fname, u))
+  }
+  if (!is.null(exclusive)) {
+    if (all(!missing[exclusive])) {
+      return(sprintf("%s: specify %s or %s but not both", fname, exclusive[[1L]], exclusive[[2L]]))
+    }
+    if (one_required && all(missing[exclusive])) {
+      return(sprintf("%s: %s or %s has to be given", fname, exclusive[[1L]], exclusive[[2L]]))
+    }
+  }
+  for (i in seq_along(kinds)) {
+    if (missing[[i]]) next
     if (!is_sample_operand(all_types[[i]], c("double", "integer", "int"))) {
       return(sprintf("%s: %s has to be a double vector or scalar", fname, kinds[[i]]))
     }
   }
-  if (!is_scalar_of(all_types[[4L]], c("logical", "bool"))) {
-    return(sprintf("%s: log has to be a scalar logical", fname))
+  for (i in seq_along(flags)) {
+    if (!is_scalar_of(all_types[[length(kinds) + i]], c("logical", "bool"))) {
+      return(sprintf("%s: %s has to be a scalar logical", fname, flags[[i]]))
+    }
   }
-  all_scalar <- all(vapply(all_types[1:3], function(t) t$get_data_struct() == "scalar", logical(1L)))
+  given <- all_types[seq_along(kinds)][!missing]
+  all_scalar <- all(vapply(given, function(t) t$get_data_struct() == "scalar", logical(1L)))
   t <- make_inferred_type(if (all_scalar) "scalar" else "vector", "double", info_env$r_fct, info_env$real_type)
   node$internal_type <- t
   t
@@ -2764,6 +2824,144 @@ function_registry_global$add(
   },
   check_fct = mock,
   group = "function_node", cpp_name = "etr::uniform_density", deriv_possible = TRUE
+)
+density_functions <- list(
+  list(name = "dpois", kinds = c("x", "lambda"), cpp_name = "etr::poisson_density",
+       docu = "Poisson. Derivatives w.r.t. lambda."),
+  list(name = "dbinom", kinds = c("x", "size", "prob"), cpp_name = "etr::binomial_density",
+       docu = "Binomial. Derivatives w.r.t. prob."),
+  list(name = "dnbinom", kinds = c("x", "size", "prob", "mu"), defaults = list(prob = NA, mu = NA),
+       exclusive = c("prob", "mu"), one_required = TRUE, cpp_name = "etr::negative_binomial_density",
+       docu = "Negative binomial; give prob or mu. Derivatives w.r.t. size and prob / mu."),
+  list(name = "dgeom", kinds = c("x", "prob"), cpp_name = "etr::geometric_density",
+       docu = "Geometric. Derivatives w.r.t. prob."),
+  list(name = "dhyper", kinds = c("x", "m", "n", "k"), cpp_name = "etr::hypergeometric_density",
+       docu = "Hypergeometric. No derivatives (all arguments are counts)."),
+  list(name = "dexp", kinds = c("x", "rate"), defaults = list(rate = 1), cpp_name = "etr::exponential_density",
+       docu = "Exponential. Derivatives w.r.t. x and rate."),
+  list(name = "dgamma", kinds = c("x", "shape", "rate", "scale"), defaults = list(rate = NA, scale = NA),
+       exclusive = c("rate", "scale"), cpp_name = "etr::gamma_density",
+       docu = "Gamma; rate = 1 if neither rate nor scale is given. Derivatives w.r.t. x, shape and rate / scale."),
+  list(name = "dbeta", kinds = c("x", "shape1", "shape2", "ncp"), defaults = list(ncp = NA),
+       cpp_name = "etr::beta_density",
+       docu = "Beta; noncentral if ncp is given. Derivatives w.r.t. x, shape1 and shape2 (not with ncp)."),
+  list(name = "dlnorm", kinds = c("x", "meanlog", "sdlog"), defaults = list(meanlog = 0, sdlog = 1),
+       cpp_name = "etr::lognormal_density", docu = "Log-normal. Derivatives w.r.t. x, meanlog and sdlog."),
+  list(name = "dlogis", kinds = c("x", "location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::logistic_density", docu = "Logistic. Derivatives w.r.t. x, location and scale."),
+  list(name = "dcauchy", kinds = c("x", "location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::cauchy_density", docu = "Cauchy. Derivatives w.r.t. x, location and scale."),
+  list(name = "dweibull", kinds = c("x", "shape", "scale"), defaults = list(scale = 1),
+       cpp_name = "etr::weibull_density", docu = "Weibull. Derivatives w.r.t. x, shape and scale."),
+  list(name = "dt", kinds = c("x", "df", "ncp"), defaults = list(ncp = NA), unsupported = "ncp",
+       cpp_name = "etr::t_density", docu = "Student t (ncp not supported yet). Derivatives w.r.t. x and df."),
+  list(name = "dchisq", kinds = c("x", "df", "ncp"), defaults = list(ncp = NA),
+       cpp_name = "etr::chi_squared_density",
+       docu = "Chi-squared; noncentral if ncp is given. Derivatives w.r.t. x and df (not with ncp)."),
+  list(name = "df", kinds = c("x", "df1", "df2", "ncp"), defaults = list(ncp = NA),
+       cpp_name = "etr::f_density",
+       docu = "F; noncentral if ncp is given. Derivatives w.r.t. x, df1 and df2 (not with ncp)."),
+  list(name = "dwilcox", kinds = c("x", "m", "n"), cpp_name = "etr::wilcoxon_density",
+       docu = "Wilcoxon rank sum statistic. No derivatives (all arguments are counts)."),
+  list(name = "dsignrank", kinds = c("x", "n"), cpp_name = "etr::signed_rank_density",
+       docu = "Wilcoxon signed rank statistic. No derivatives (all arguments are counts).")
+)
+for (density_function in density_functions) {
+  local({
+    entry <- density_function
+    signature <- vapply(entry$kinds, function(kind) {
+      if (kind %in% names(entry$defaults)) paste0(kind, " = ", deparse(entry$defaults[[kind]])) else kind
+    }, character(1L))
+    function_registry_global$add(
+      name = entry$name, num_args = length(entry$kinds) + 1L, arg_names = c(entry$kinds, "log"),
+      defaults = c(entry$defaults, list(log = FALSE)),
+      docu = paste0(
+        entry$name, "(", paste(signature, collapse = ", "), ", log = FALSE)\n",
+        "Density like R's ", entry$name, ". ", entry$docu
+      ),
+      infer_fct = function(node, vars_list, info_env, function_registry) {
+        infer_density(node, vars_list, info_env, function_registry, entry$name, entry$kinds,
+                      exclusive = entry$exclusive, one_required = isTRUE(entry$one_required),
+                      unsupported = entry$unsupported)
+      },
+      check_fct = mock,
+      group = "function_node", cpp_name = entry$cpp_name, deriv_possible = TRUE
+    )
+  })
+}
+rm(density_function, density_functions)
+function_registry_global$add(
+  name = "dmultinom", num_args = 4, arg_names = c("x", "size", "prob", "log"),
+  defaults = list(size = NA, log = FALSE),
+  docu = paste0(
+    "dmultinom(x, size = NULL, prob, log = FALSE)\n",
+    "Multinomial probability, like R's dmultinom; returns a scalar. Derivatives w.r.t. prob."
+  ),
+  infer_fct = function(node, vars_list, info_env, function_registry) {
+    all_types <- lapply(node$args, function(arg) {
+      infer(arg, vars_list, info_env, function_registry)
+    })
+    for (t in all_types) if (is.character(t)) return(t)
+    numeric_types <- c("double", "integer", "int")
+    if (!is_sample_operand(all_types[[1L]], numeric_types)) {
+      return("dmultinom: x has to be a double vector or scalar")
+    }
+    if (!is_missing_default(node$args[[2L]]) && !is_scalar_of(all_types[[2L]], numeric_types)) {
+      return("dmultinom: size has to be a scalar")
+    }
+    if (!is_sample_operand(all_types[[3L]], numeric_types)) {
+      return("dmultinom: prob has to be a double vector or scalar")
+    }
+    if (!is_scalar_of(all_types[[4L]], c("logical", "bool"))) {
+      return("dmultinom: log has to be a scalar logical")
+    }
+    t <- make_inferred_type("scalar", "double", info_env$r_fct, info_env$real_type)
+    node$internal_type <- t
+    t
+  },
+  check_fct = mock,
+  group = "function_node", cpp_name = "etr::multinomial_density", deriv_possible = TRUE
+)
+probability_functions <- list(
+  list(name = "pnorm", kinds = c("q", "mean", "sd"), defaults = list(mean = 0, sd = 1),
+       cpp_name = "etr::normal_cdf",
+       docu = "Distribution function of the normal distribution, like R's pnorm. Derivatives w.r.t. q, mean and sd."),
+  list(name = "plogis", kinds = c("q", "location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::logistic_cdf",
+       docu = "Distribution function of the logistic distribution, like R's plogis. Derivatives w.r.t. q, location and scale."),
+  list(name = "qlogis", kinds = c("p", "location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::logistic_quantile",
+       docu = "Quantile function of the logistic distribution, like R's qlogis. Derivatives w.r.t. p, location and scale.")
+)
+for (probability_function in probability_functions) {
+  local({
+    entry <- probability_function
+    defaults_string <- paste0(names(entry$defaults), " = ", unlist(entry$defaults), collapse = ", ")
+    function_registry_global$add(
+      name = entry$name, num_args = 5, arg_names = c(entry$kinds, "lower.tail", "log.p"),
+      defaults = c(entry$defaults, list(lower.tail = TRUE, log.p = FALSE)),
+      docu = paste0(
+        entry$name, "(", entry$kinds[[1L]], ", ", defaults_string, ", lower.tail = TRUE, log.p = FALSE)\n",
+        entry$docu
+      ),
+      infer_fct = function(node, vars_list, info_env, function_registry) {
+        infer_density(node, vars_list, info_env, function_registry, entry$name, entry$kinds,
+                      flags = c("lower.tail", "log.p"))
+      },
+      check_fct = mock,
+      group = "function_node", cpp_name = entry$cpp_name, deriv_possible = TRUE
+    )
+  })
+}
+rm(probability_function, probability_functions)
+function_registry_global$add(
+  name = "logsumexp", num_args = 1, arg_names = NA,
+  docu = paste0(
+    "logsumexp(x)  # log(sum(exp(x))) without overflow; not in base R\n",
+    "Derivative w.r.t. x: the softmax weights exp(x - logsumexp(x))."
+  ),
+  infer_fct = infer_reduce_fixed_type("double"),
+  check_fct = mock, group = "unary_node", cpp_name = "etr::logsumexp"
 )
 function_registry_global$add(
   name = "cvode", num_args = c(5, 6), arg_names = c("rhs", "y0", "times", "params", "options", "jac"),

@@ -66,6 +66,14 @@ struct HessianSweep {
       case ROp::Log10: d1 = 1.0 / (x * std::log(10.0)); d2 = -d1 / x; break;
       case ROp::Sqrt:  d1 = 0.5 / y; d2 = -0.25 / (y * y * y); break;
       case ROp::Abs:   d1 = x >= 0.0 ? 1.0 : -1.0; d2 = 0.0; break;
+      case ROp::Lgamma:
+        d1 = nmath::digamma_function(x); d2 = nmath::trigamma_function(x); break;
+      case ROp::Digamma:
+        d1 = nmath::trigamma_function(x); d2 = nmath::polygamma_function(x, 2); break;
+      case ROp::Trigamma:
+        d1 = nmath::polygamma_function(x, 2); d2 = nmath::polygamma_function(x, 3); break;
+      case ROp::Log1p: d1 = 1.0 / (1.0 + x); d2 = -d1 * d1; break;
+      case ROp::Expm1: d1 = y + 1.0; d2 = d1; break;
       default:         d1 = 0.0; d2 = 0.0;
     }
   }
