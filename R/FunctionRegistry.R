@@ -2922,6 +2922,141 @@ function_registry_global$add(
   check_fct = mock,
   group = "function_node", cpp_name = "etr::multinomial_density", deriv_possible = TRUE
 )
+# r*: engine-first; parameters recycled like R; always a vector
+infer_draw <- function(node, vars_list, info_env, function_registry, fname, kinds, base_type,
+                       exclusive = NULL, one_required = FALSE, unsupported = NULL) {
+  all_types <- lapply(node$args, function(arg) {
+    infer(arg, vars_list, info_env, function_registry)
+  })
+  for (t in all_types) if (is.character(t)) return(t)
+  numeric_types <- c("double", "integer", "int")
+  engine <- all_types[[1L]]
+  if (!is_options_type(engine, "mersenne_twister")) {
+    return(sprintf("%s: engine has to be created by mersenne_twister()", fname))
+  }
+  if (engine$get_const_or_mut() == "const") {
+    return(sprintf("%s: engine cannot be const (drawing advances it)", fname))
+  }
+  if (!is_sample_operand(all_types[[2L]], numeric_types)) {
+    return(sprintf("%s: n has to be a number or a vector", fname))
+  }
+  parameters <- node$args[-(1:2)]
+  missing <- vapply(parameters, is_missing_default, logical(1L))
+  names(missing) <- kinds
+  for (u in unsupported) {
+    if (!missing[[u]]) return(sprintf("%s: %s is not supported yet", fname, u))
+  }
+  if (!is.null(exclusive)) {
+    if (all(!missing[exclusive])) {
+      return(sprintf("%s: specify %s or %s but not both", fname, exclusive[[1L]], exclusive[[2L]]))
+    }
+    if (one_required && all(missing[exclusive])) {
+      return(sprintf("%s: %s or %s has to be given", fname, exclusive[[1L]], exclusive[[2L]]))
+    }
+  }
+  for (i in seq_along(kinds)) {
+    if (missing[[i]]) next
+    if (!is_sample_operand(all_types[[2L + i]], numeric_types)) {
+      return(sprintf("%s: %s has to be a double vector or scalar", fname, kinds[[i]]))
+    }
+  }
+  # rnbinom(mu = ) is double in R (C_rnbinom_mu is DEFRAND2_REAL)
+  if (fname == "rnbinom" && !missing[["mu"]]) base_type <- "double"
+  t <- make_inferred_type("vector", base_type, info_env$r_fct, info_env$real_type)
+  node$internal_type <- t
+  t
+}
+draw_functions <- list(
+  list(name = "rnorm", kinds = c("mean", "sd"), defaults = list(mean = 0, sd = 1), cpp_name = "etr::normal_draws"),
+  list(name = "runif", kinds = c("min", "max"), defaults = list(min = 0, max = 1), cpp_name = "etr::uniform_draws"),
+  list(name = "rexp", kinds = "rate", defaults = list(rate = 1), cpp_name = "etr::exponential_draws"),
+  list(name = "rgamma", kinds = c("shape", "rate", "scale"), defaults = list(rate = NA, scale = NA),
+       exclusive = c("rate", "scale"), cpp_name = "etr::gamma_draws"),
+  list(name = "rbeta", kinds = c("shape1", "shape2", "ncp"), defaults = list(ncp = NA), cpp_name = "etr::beta_draws"),
+  list(name = "rchisq", kinds = c("df", "ncp"), defaults = list(ncp = NA), cpp_name = "etr::chi_squared_draws"),
+  list(name = "rt", kinds = c("df", "ncp"), defaults = list(ncp = NA), cpp_name = "etr::t_draws"),
+  list(name = "rf", kinds = c("df1", "df2", "ncp"), defaults = list(ncp = NA), cpp_name = "etr::f_draws"),
+  list(name = "rlnorm", kinds = c("meanlog", "sdlog"), defaults = list(meanlog = 0, sdlog = 1),
+       cpp_name = "etr::lognormal_draws"),
+  list(name = "rlogis", kinds = c("location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::logistic_draws"),
+  list(name = "rcauchy", kinds = c("location", "scale"), defaults = list(location = 0, scale = 1),
+       cpp_name = "etr::cauchy_draws"),
+  list(name = "rweibull", kinds = c("shape", "scale"), defaults = list(scale = 1), cpp_name = "etr::weibull_draws"),
+  list(name = "rpois", kinds = "lambda", base_type = "integer", cpp_name = "etr::poisson_draws"),
+  list(name = "rbinom", kinds = c("size", "prob"), base_type = "integer", cpp_name = "etr::binomial_draws"),
+  list(name = "rgeom", kinds = "prob", base_type = "integer", cpp_name = "etr::geometric_draws"),
+  list(name = "rnbinom", kinds = c("size", "prob", "mu"), defaults = list(prob = NA, mu = NA),
+       exclusive = c("prob", "mu"), one_required = TRUE, base_type = "integer",
+       cpp_name = "etr::negative_binomial_draws"),
+  list(name = "rhyper", count_name = "nn", kinds = c("m", "n", "k"), base_type = "integer",
+       cpp_name = "etr::hypergeometric_draws"),
+  list(name = "rwilcox", count_name = "nn", kinds = c("m", "n"), base_type = "integer",
+       cpp_name = "etr::wilcoxon_draws"),
+  list(name = "rsignrank", count_name = "nn", kinds = "n", base_type = "integer",
+       cpp_name = "etr::signed_rank_draws")
+)
+for (draw_function in draw_functions) {
+  local({
+    entry <- draw_function
+    base_type <- if (is.null(entry$base_type)) "double" else entry$base_type
+    count_name <- if (is.null(entry$count_name)) "n" else entry$count_name
+    signature <- vapply(entry$kinds, function(kind) {
+      if (kind %in% names(entry$defaults)) paste0(kind, " = ", deparse(entry$defaults[[kind]])) else kind
+    }, character(1L))
+    function_registry_global$add(
+      name = entry$name, num_args = length(entry$kinds) + 2L, arg_names = c("engine", count_name, entry$kinds),
+      defaults = entry$defaults,
+      docu = paste0(
+        entry$name, "(engine, ", count_name, ", ", paste(signature, collapse = ", "), ")\n",
+        "Like R's ", entry$name, " after set.seed(seed) for engine = mersenne_twister(seed); advances engine. ",
+        "Returns a ", base_type, " vector",
+        if (base_type == "integer") " (NA where R would switch to double above .Machine$integer.max)" else "",
+        ". No derivatives."
+      ),
+      infer_fct = function(node, vars_list, info_env, function_registry) {
+        infer_draw(node, vars_list, info_env, function_registry, entry$name, entry$kinds, base_type,
+                   exclusive = entry$exclusive, one_required = isTRUE(entry$one_required),
+                   unsupported = entry$unsupported)
+      },
+      check_fct = mock,
+      group = "function_node", cpp_name = entry$cpp_name, deriv_possible = TRUE
+    )
+  })
+}
+rm(draw_function, draw_functions)
+function_registry_global$add(
+  name = "rmultinom", num_args = 4, arg_names = c("engine", "n", "size", "prob"),
+  docu = paste0(
+    "rmultinom(engine, n, size, prob)\n",
+    "Like R's rmultinom after set.seed(seed) for engine = mersenne_twister(seed); advances engine. ",
+    "Returns an integer matrix with length(prob) rows and n columns. No derivatives."
+  ),
+  infer_fct = function(node, vars_list, info_env, function_registry) {
+    all_types <- lapply(node$args, function(arg) {
+      infer(arg, vars_list, info_env, function_registry)
+    })
+    for (t in all_types) if (is.character(t)) return(t)
+    numeric_types <- c("double", "integer", "int")
+    engine <- all_types[[1L]]
+    if (!is_options_type(engine, "mersenne_twister")) {
+      return("rmultinom: engine has to be created by mersenne_twister()")
+    }
+    if (engine$get_const_or_mut() == "const") {
+      return("rmultinom: engine cannot be const (drawing advances it)")
+    }
+    if (!is_scalar_of(all_types[[2L]], numeric_types)) return("rmultinom: n has to be a scalar")
+    if (!is_scalar_of(all_types[[3L]], numeric_types)) return("rmultinom: size has to be a scalar")
+    if (!is_sample_operand(all_types[[4L]], numeric_types)) {
+      return("rmultinom: prob has to be a double vector or scalar")
+    }
+    t <- make_inferred_type("matrix", "integer", info_env$r_fct, info_env$real_type)
+    node$internal_type <- t
+    t
+  },
+  check_fct = mock,
+  group = "function_node", cpp_name = "etr::multinomial_draws", deriv_possible = TRUE
+)
 probability_functions <- list(
   list(name = "pnorm", kinds = c("q", "mean", "sd"), defaults = list(mean = 0, sd = 1),
        cpp_name = "etr::normal_cdf",

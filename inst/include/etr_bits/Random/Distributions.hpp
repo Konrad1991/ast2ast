@@ -7,6 +7,8 @@
 #include "Sample.hpp"
 #include "Density.hpp"
 #include "Probability.hpp"
+#include "nmath/random.hpp"
+#include "Draws.hpp"
 
 namespace etr {
 
@@ -20,21 +22,7 @@ template <typename Engine> struct normal_distribution {
   normal_distribution(const Engine& engine_, const M& mean_, const S& sd_)
       : engine(engine_), mean(static_cast<double>(get_val(mean_))), sd(static_cast<double>(get_val(sd_))) {}
 
-  // R's norm_rand() with normal.kind = "Inversion" (nmath/snorm.c)
-  double norm_rand() {
-    constexpr double big = 134217728; // 2^27
-    double u1 = engine.runif();
-    u1 = static_cast<int>(big * u1) + engine.runif();
-    return nmath::normal_quantile(u1 / big, 0.0, 1.0, true, false);
-  }
-  // R's rnorm(mu, sigma) (nmath/rnorm.c)
-  double draw_one() {
-    const double mu = get_val(mean);
-    const double sigma = get_val(sd);
-    if (std::isnan(mu) || !std::isfinite(sigma) || sigma < 0.) return std::numeric_limits<double>::quiet_NaN();
-    if (sigma == 0. || !std::isfinite(mu)) return mu;
-    return mu + sigma * norm_rand();
-  }
+  double draw_one() { return nmath::normal_random(engine, get_val(mean), get_val(sd)); }
 };
 
 template <typename Engine> struct uniform_distribution {
@@ -46,16 +34,7 @@ template <typename Engine> struct uniform_distribution {
   uniform_distribution(const Engine& engine_, const L& min_, const U& max_)
       : engine(engine_), min(static_cast<double>(get_val(min_))), max(static_cast<double>(get_val(max_))) {}
 
-  // R's runif(a, b) (nmath/runif.c)
-  double draw_one() {
-    const double a = get_val(min);
-    const double b = get_val(max);
-    if (!std::isfinite(a) || !std::isfinite(b) || b < a) return std::numeric_limits<double>::quiet_NaN();
-    if (a == b) return a;
-    double u;
-    do { u = engine.runif(); } while (u <= 0 || u >= 1);
-    return a + (b - a) * u;
-  }
+  double draw_one() { return nmath::uniform_random(engine, get_val(min), get_val(max)); }
 };
 
 using normal = normal_distribution<mersenne_twister>;
