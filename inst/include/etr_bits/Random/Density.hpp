@@ -45,6 +45,7 @@ template <typename... Args> using ResultType = typename result_type_of<Args...>:
 // Exact value from nmath; derivatives from the log density L (constants in L can be dropped)
 template <typename T, typename MakeLogDensity>
 inline T with_log_derivatives(double value, bool give_log, MakeLogDensity&& make_log_density) {
+  static_assert(!std::is_same_v<T, Integer> && !std::is_same_v<T, Logical>, "density: result type has to be at least Double");
   if constexpr (std::is_same_v<T, Double>) {
     return Double(value);
   } else {

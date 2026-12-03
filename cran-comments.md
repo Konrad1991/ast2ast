@@ -10,6 +10,10 @@ Update from 1.1.2 to 1.2.
   * macos-latest, R-release
   * windows-latest, R-release
 * rhub: gcc-asan, clang-asan, clang-ubsan, m1-san (R-devel)
+* winbuilder:
+  * R-release
+  * R-devel
+  * R-oldrelease
 
 ## R CMD check results
 
