@@ -13,6 +13,8 @@ cl <- parallel::makeCluster(6)
 tinytest::run_test_dir("~/Documents/ast2ast/inst/tinytest", cluster = cl)
 parallel::stopCluster(cl)
 
+tinytest::run_test_file("./inst/tinytest/test_density_derivatives.R", at_home = TRUE)
+
 tinytest::run_test_file("./inst/tinytest/test_inner_functions.R")
 tinytest::run_test_file("./inst/tinytest/test_hoisted_functions.R")
 tinytest::run_test_file("./inst/tinytest/test_make_package.R")

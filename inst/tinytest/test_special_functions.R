@@ -239,3 +239,72 @@ hess <- function(theta) {
 fcpp <- ast2ast::translate(hess)
 ref_grad <- function(t) num_jac(function(u) pnorm(u[1], u[2], u[3], TRUE, TRUE) + log(sum(exp(u))), t, 1e-5)
 expect_equal(fcpp(theta), num_jac(ref_grad, theta, 1e-4), tolerance = 1e-5)
+
+# pnorm / plogis / qlogis: all combinations of lower.tail and log.p
+jac <- function(theta, flags) {
+  argtypes(theta |> type(vec(double)), flags |> type(vec(int)))
+  loss <- function(theta, flags) {
+    argtypes(theta |> type(vec(double)), flags |> type(vec(int)))
+    returntype(vec(double))
+    lower <- flags[[1L]] == 1L
+    logp <- flags[[2L]] == 1L
+    q <- theta[[1L]]
+    m <- theta[[2L]]
+    s <- theta[[3L]]
+    p <- theta[[4L]]
+    out <- numeric(3L)
+    out[[1L]] <- pnorm(q, m, s, lower, logp)
+    out[[2L]] <- plogis(q, m, s, lower, logp)
+    out[[3L]] <- qlogis(p, m, s, lower, logp)
+    out
+  }
+  jacobian(loss, theta, flags)
+}
+for (d in c("forward", "reverse")) {
+  fcpp <- ast2ast::translate(jac, derivative = d)
+  for (lower in c(TRUE, FALSE)) for (logp in c(TRUE, FALSE)) {
+    theta <- c(0.8, 0.3, 1.7, if (logp) -0.9 else 0.35)
+    ref <- function(t) c(pnorm(t[1], t[2], t[3], lower, logp), plogis(t[1], t[2], t[3], lower, logp),
+                         qlogis(t[4], t[2], t[3], lower, logp))
+    expect_equal(fcpp(theta, as.integer(c(lower, logp))), num_jac(ref, theta), tolerance = 1e-7,
+                 info = paste(d, "lower =", lower, "log =", logp))
+  }
+  # far out in the tail: finite, not 0 / 0
+  z <- -40
+  ratio <- exp(dnorm(z, log = TRUE) - pnorm(z, log.p = TRUE))
+  res <- fcpp(c(z, 0, 1, -0.9), c(1L, 1L))
+  expect_equal(res[1, ], c(ratio, -ratio, -z * ratio, 0), tolerance = 1e-10, info = d)
+  expect_equal(res[2, ], c(1, -1, -z, 0), tolerance = 1e-10, info = d)
+}
+
+hess <- function(theta, flags) {
+  argtypes(theta |> type(vec(double)), flags |> type(vec(int)))
+  loss <- function(theta, flags) {
+    argtypes(theta |> type(vec(double)), flags |> type(vec(int)))
+    returntype(double)
+    lower <- flags[[1L]] == 1L
+    logp <- flags[[2L]] == 1L
+    if (flags[[3L]] == 1L) return(pnorm(theta[[1L]], theta[[2L]], theta[[3L]], lower, logp))
+    if (flags[[3L]] == 2L) return(plogis(theta[[1L]], theta[[2L]], theta[[3L]], lower, logp))
+    return(qlogis(theta[[1L]], theta[[2L]], theta[[3L]], lower, logp))
+  }
+  hessian(loss, theta, flags)
+}
+fcpp <- ast2ast::translate(hess)
+num_hess <- function(f, x, h = 1e-4) {
+  n <- length(x)
+  res <- matrix(0, n, n)
+  for (i in seq_len(n)) for (j in seq_len(n)) {
+    ei <- replace(numeric(n), i, h)
+    ej <- replace(numeric(n), j, h)
+    res[i, j] <- (f(x + ei + ej) - f(x + ei - ej) - f(x - ei + ej) + f(x - ei - ej)) / (4 * h^2)
+  }
+  res
+}
+fs <- list(pnorm, plogis, qlogis)
+for (i in 1:3) for (lower in c(TRUE, FALSE)) for (logp in c(TRUE, FALSE)) {
+  theta <- c(if (i < 3L) 0.8 else if (logp) -0.9 else 0.35, 0.3, 1.7)
+  expected <- num_hess(function(t) fs[[i]](t[1], t[2], t[3], lower, logp), theta)
+  expect_equal(fcpp(theta, as.integer(c(lower, logp, i))), expected, tolerance = 1e-5,
+               info = paste("test", i, "lower =", lower, "log =", logp))
+}

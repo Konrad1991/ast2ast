@@ -58,6 +58,16 @@ inline T with_log_derivatives(double value, bool give_log, MakeLogDensity&& make
   }
 }
 
+// 0 * log(0) is NaN, but the term vanishes at the boundary of the support
+template <typename T> inline T times_log(const T& factor, const T& argument) {
+  if (get_val(factor) == 0. && get_val(argument) == 0.) return T(0.0);
+  return T(factor * argument.log());
+}
+template <typename T> inline T times_log1p(const T& factor, const T& argument) {
+  if (get_val(factor) == 0. && get_val(argument) == -1.) return T(0.0);
+  return T(factor * log1p(argument));
+}
+
 template <typename L> inline bool log_as_bool(const L& l) {
   const auto lv = get_scalar_val(l);
   ass<"density: log has to be TRUE or FALSE">(!lv.isNA());
@@ -146,7 +156,7 @@ inline auto poisson_density(const X& x, const Lambda& lambda, const L& log) {
     const double count = value_of(x);
     const double value = nmath::poisson_density(count, value_of(lambda), give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
-      return T(nmath::force_integer(count)) * T(lambda).log() - T(lambda);
+      return T(density_internally::times_log(T(nmath::force_integer(count)), T(lambda)) - T(lambda));
     });
   }, x, lambda);
 }
@@ -160,7 +170,8 @@ inline auto binomial_density(const X& x, const N& size, const P& prob, const L& 
     const double value = nmath::binomial_density(count, trials, value_of(prob), give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
       const double successes = nmath::force_integer(count);
-      return T(successes) * T(prob).log() + T(nmath::force_integer(trials) - successes) * log1p(-T(prob));
+      return T(density_internally::times_log(T(successes), T(prob)) +
+               density_internally::times_log1p(T(nmath::force_integer(trials) - successes), T(-T(prob))));
     });
   }, x, size, prob);
 }
@@ -178,7 +189,8 @@ inline auto negative_binomial_density(const X& x, const S& size, const P& prob, 
       const double value = nmath::negative_binomial_density(count, value_of(size), value_of(prob), give_log);
       return density_internally::with_log_derivatives<T>(value, give_log, [&] {
         const T failures(nmath::force_integer(count));
-        return lgamma(failures + T(size)) - lgamma(T(size)) + T(size) * T(prob).log() + failures * log1p(-T(prob));
+        return T(lgamma(failures + T(size)) - lgamma(T(size)) + T(size) * T(prob).log() +
+                 density_internally::times_log1p(failures, T(-T(prob))));
       });
     }, x, size, prob);
   } else {
@@ -189,10 +201,10 @@ inline auto negative_binomial_density(const X& x, const S& size, const P& prob, 
       const double value = nmath::negative_binomial_mu_density(count, size_value, value_of(mu), give_log);
       return density_internally::with_log_derivatives<T>(value, give_log, [&] {
         const T failures(nmath::force_integer(count));
-        if (!std::isfinite(size_value)) return T(failures * T(mu).log() - T(mu));
+        if (!std::isfinite(size_value)) return T(density_internally::times_log(failures, T(mu)) - T(mu));
         const T total = T(size) + T(mu);
         return T(lgamma(failures + T(size)) - lgamma(T(size)) + T(size) * (T(size) / total).log() +
-                 failures * (T(mu) / total).log());
+                 density_internally::times_log(failures, T(T(mu) / total)));
       });
     }, x, size, mu);
   }
@@ -206,7 +218,7 @@ inline auto geometric_density(const X& x, const P& prob, const L& log) {
     const double count = value_of(x);
     const double value = nmath::geometric_density(count, value_of(prob), give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
-      return T(prob).log() + T(nmath::force_integer(count)) * log1p(-T(prob));
+      return T(T(prob).log() + density_internally::times_log1p(T(nmath::force_integer(count)), T(-T(prob))));
     });
   }, x, prob);
 }
@@ -244,7 +256,8 @@ inline auto gamma_density(const X& x, const A& shape, const R& rate, const S& sc
     const double value = nmath::gamma_density(value_of(x), value_of(shape), scale_value, give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
       const T scale = is_rate ? T(T(1.0) / T(rate_or_scale)) : T(rate_or_scale);
-      return (T(shape) - T(1.0)) * T(x).log() - T(x) / scale - lgamma(T(shape)) - T(shape) * scale.log();
+      return T(density_internally::times_log(T(T(shape) - T(1.0)), T(x)) - T(x) / scale - lgamma(T(shape)) -
+               T(shape) * scale.log());
     });
   };
   const bool give_log = density_internally::log_as_bool(log);
@@ -270,7 +283,8 @@ inline auto beta_density(const X& x, const A& shape1, const B& shape2, const L& 
     using density_internally::value_of;
     const double value = nmath::beta_density(value_of(x), value_of(a), value_of(b), give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
-      return T((T(a) - T(1.0)) * T(x).log() + (T(b) - T(1.0)) * log1p(-T(x)) - lbeta_function(T(a), T(b)));
+      return T(density_internally::times_log(T(T(a) - T(1.0)), T(x)) +
+               density_internally::times_log1p(T(T(b) - T(1.0)), T(-T(x))) - lbeta_function(T(a), T(b)));
     });
   }, x, shape1, shape2);
 }
@@ -323,8 +337,11 @@ inline auto weibull_density(const X& x, const K& shape, const S& scale, const L&
     using density_internally::value_of;
     const double value = nmath::weibull_density(value_of(x), value_of(shape), value_of(scale), give_log);
     return density_internally::with_log_derivatives<T>(value, give_log, [&] {
-      const T log_ratio = (T(x) / T(scale)).log();
-      return T(shape).log() - T(scale).log() + (T(shape) - T(1.0)) * log_ratio - (T(shape) * log_ratio).exp();
+      const T ratio = T(x) / T(scale);
+      // finite density at x = 0 only for shape = 1 (exponential)
+      if (get_val(ratio) == 0.) return T(T(shape).log() - T(scale).log() - ratio);
+      const T log_ratio = ratio.log();
+      return T(T(shape).log() - T(scale).log() + (T(shape) - T(1.0)) * log_ratio - (T(shape) * log_ratio).exp());
     });
   }, x, shape, scale);
 }
@@ -362,7 +379,7 @@ inline auto chi_squared_density(const X& x, const N& df, const C& ncp, const L& 
       const double value = nmath::chi_squared_density(value_of(x), value_of(n), give_log);
       return density_internally::with_log_derivatives<T>(value, give_log, [&] {
         const T half = T(n) * T(0.5);
-        return T((half - T(1.0)) * T(x).log() - T(x) * T(0.5) - lgamma(half) - half * T(nmath::ln2));
+        return T(density_internally::times_log(T(half - T(1.0)), T(x)) - T(x) * T(0.5) - lgamma(half) - half * T(nmath::ln2));
       });
     }, x, df);
   }
@@ -385,7 +402,7 @@ inline auto f_density(const X& x, const M& df1, const N& df2, const C& ncp, cons
       const double value = nmath::f_density(value_of(x), value_of(m), value_of(n), give_log);
       return density_internally::with_log_derivatives<T>(value, give_log, [&] {
         const T half_m = T(m) * T(0.5), half_n = T(n) * T(0.5);
-        return T(half_m * T(m).log() + half_n * T(n).log() + (half_m - T(1.0)) * T(x).log() -
+        return T(half_m * T(m).log() + half_n * T(n).log() + density_internally::times_log(T(half_m - T(1.0)), T(x)) -
                  (half_m + half_n) * (T(n) + T(m) * T(x)).log() - lbeta_function(half_m, half_n));
       });
     }, x, df1, df2);

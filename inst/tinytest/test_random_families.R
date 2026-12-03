@@ -157,3 +157,113 @@ expect_identical(fcpp(10L, 100L, 25L, c(0.1, 0, 0.3, 0.6)), rmultinom(100L, 25L,
 set.seed(10)
 expect_identical(fcpp(10L, 7L, 40L, c(1.5, 4)), rmultinom(7L, 40L, c(1.5, 4)))
 expect_error(fcpp(10L, 7L, 40L, c(-1, 4)), pattern = "negative probability")
+
+# --- invalid and degenerate parameters: same as R ----------------------------------
+
+f <- function(seed, n, a, b, test) {
+  argtypes(seed |> type(int), n |> type(int), a |> type(vec(double)), b |> type(vec(double)),
+           test |> type(int))
+  e <- mersenne_twister(seed)
+  if (test == 1L) return(rnorm(e, n, a, b))
+  if (test == 2L) return(runif(e, n, a, b))
+  if (test == 3L) return(rexp(e, n, a))
+  if (test == 4L) return(rgamma(e, n, a, b))
+  if (test == 5L) return(rgamma(e, n, a, scale = b))
+  if (test == 6L) return(rbeta(e, n, a, b))
+  if (test == 7L) return(rchisq(e, n, a))
+  if (test == 8L) return(rt(e, n, a))
+  if (test == 9L) return(rf(e, n, a, b))
+  if (test == 10L) return(rlnorm(e, n, a, b))
+  if (test == 11L) return(rlogis(e, n, a, b))
+  if (test == 12L) return(rcauchy(e, n, a, b))
+  return(rweibull(e, n, a, b))
+}
+fcpp <- ast2ast::translate(f)
+# list(a, b): one invalid, then degenerate but valid
+params <- list(
+  list(c(0, -1), c(2, 0)), list(c(5, 3), c(3, 3)), list(c(-1, 0), c(Inf, 0)), list(c(-1, 1), c(0, 1)),
+  list(c(1, -1), c(0, 1)), list(c(-1, 1), c(0, 1)), list(c(-1, 0), c(0, 0)), list(c(-1, 0), c(Inf, 0)),
+  list(c(-1, 1), c(Inf, 3)), list(c(0, -1), c(2, 0)), list(c(0, Inf), c(2, 0)), list(c(0, -1), c(2, 0)),
+  list(c(-1, 1), c(1, 0))
+)
+for (i in seq_along(ref)) {
+  invalid <- params[[i]][[1L]]
+  degenerate <- params[[i]][[2L]]
+  set.seed(11)
+  expected <- suppressWarnings(ref[[i]](5L, invalid[1], invalid[2]))
+  expect_true(all(is.nan(expected)), info = paste("reference", i))
+  expect_warning(res <- fcpp(11L, 5L, invalid[1], invalid[2], i), pattern = "NAs produced", info = paste("test", i))
+  expect_equal(res, expected, info = paste("invalid", i))
+  set.seed(11)
+  expected <- suppressWarnings(ref[[i]](5L, degenerate[1], degenerate[2]))
+  res <- suppressWarnings(fcpp(11L, 5L, degenerate[1], degenerate[2], i))
+  expect_equal(res, expected, info = paste("degenerate", i))
+}
+# empty parameter
+expect_warning(res <- fcpp(11L, 3L, numeric(0), 1, 1L), pattern = "NAs produced")
+expect_identical(res, suppressWarnings(rnorm(3L, numeric(0), 1)))
+expect_error(fcpp(11L, -1L, 0, 1, 1L), pattern = "n has to be a non-negative number")
+
+f <- function(seed, n, a, b, k, test) {
+  argtypes(seed |> type(int), n |> type(int), a |> type(double), b |> type(double), k |> type(double),
+           test |> type(int))
+  e <- mersenne_twister(seed)
+  if (test == 1L) return(rpois(e, n, a))
+  if (test == 2L) return(rbinom(e, n, a, b))
+  if (test == 3L) return(rgeom(e, n, b))
+  if (test == 4L) return(rnbinom(e, n, a, b))
+  if (test == 5L) return(rhyper(e, n, a, b, k))
+  if (test == 6L) return(rwilcox(e, n, a, b))
+  return(rsignrank(e, n, a))
+}
+fcpp <- ast2ast::translate(f)
+ref <- list(
+  function(n, a, b, k) rpois(n, a), function(n, a, b, k) rbinom(n, a, b), function(n, a, b, k) rgeom(n, b),
+  function(n, a, b, k) rnbinom(n, a, b), function(n, a, b, k) rhyper(n, a, b, k),
+  function(n, a, b, k) rwilcox(n, a, b), function(n, a, b, k) rsignrank(n, a)
+)
+invalid <- list(c(-1, 0, 0), c(5, 1.5, 0), c(0, 0, 0), c(2, 0, 0), c(3, 4, 8), c(-1, 3, 0), c(-1, 0, 0))
+degenerate <- list(c(0, 0, 0), c(5, 1, 0), c(0, 1, 0), c(2, 1, 0), c(3, 4, 7), c(0, 3, 0), c(0, 0, 0))
+for (i in seq_along(ref)) {
+  p <- invalid[[i]]
+  set.seed(12)
+  expected <- suppressWarnings(ref[[i]](5L, p[1], p[2], p[3]))
+  expect_warning(res <- fcpp(12L, 5L, p[1], p[2], p[3], i), pattern = "NAs produced", info = paste("test", i))
+  expect_identical(res, expected, info = paste("invalid", i))
+  p <- degenerate[[i]]
+  set.seed(12)
+  expect_identical(fcpp(12L, 5L, p[1], p[2], p[3], i), ref[[i]](5L, p[1], p[2], p[3]), info = paste("degenerate", i))
+}
+
+# above .Machine$integer.max: NA instead of R's double
+expect_warning(res <- fcpp(13L, 4L, 1e10, 0, 0, 1L), pattern = "NAs produced")
+expect_identical(res, rep(NA_integer_, 4L))
+expect_warning(res <- fcpp(13L, 4L, 1e3, 1e-9, 0, 4L), pattern = "NAs produced")
+expect_identical(res, rep(NA_integer_, 4L))
+expect_warning(res <- fcpp(13L, 4L, 3e9, 10, 5, 5L), pattern = "NAs produced")
+expect_identical(res, rep(NA_integer_, 4L))
+
+# const engine
+f <- function() {
+  g <- function(e) {
+    argtypes(e |> type(mersenne_twister) |> const())
+    returntype(vec(double))
+    rnorm(e, 2L)
+  }
+  g(mersenne_twister(1L))
+}
+expect_error(ast2ast::translate(f), pattern = "rnorm: engine cannot be const")
+
+# rmultinom
+f <- function(n, size, prob) {
+  argtypes(n |> type(int), size |> type(int), prob |> type(vec(double)))
+  e <- mersenne_twister(1L)
+  rmultinom(e, n, size, prob)
+}
+fcpp <- ast2ast::translate(f)
+expect_error(fcpp(-1L, 5L, c(0.5, 0.5)), pattern = "invalid first argument")
+expect_error(fcpp(2L, -5L, c(0.5, 0.5)), pattern = "invalid second argument")
+expect_error(fcpp(2L, 5L, c(0.5, NA)), pattern = "NA in probability vector")
+expect_error(fcpp(2L, 5L, c(0, 0)), pattern = "no positive probabilities")
+set.seed(1)
+expect_identical(fcpp(2L, 0L, c(0.5, 0.5)), rmultinom(2L, 0L, c(0.5, 0.5)))
