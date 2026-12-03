@@ -32,7 +32,8 @@ changes in ast2ast version 1.2
   No-U-Turn sampler for a log posterior `f` with gradient by reverse AD, step
   size and diagonal mass matrix tuned during warmup (as Stan). Chains can run on
   several threads (`nuts_options(n_threads = )`) with the same draws. A solver
-  failure inside `f` (`cvode`, `ida`) counts as divergent transition. `$draws`
+  failure inside `f` (`cvode`, `ida`) counts as divergent transition. Warns about
+  divergent transitions, `max_treedepth` and a large Rhat. `$draws`
   fits `posterior::as_draws_array()`. See the vignette "Bayesian sampling with nuts".
 - Random numbers without global state: `e <- mersenne_twister(seed)`,
   `d <- normal(e, mean, sd)` / `uniform(e, min, max)` and `draw(d, n)` give

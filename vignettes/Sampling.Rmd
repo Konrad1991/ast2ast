@@ -85,6 +85,12 @@ sum(res$divergent)
 posterior::summarise_draws(posterior::as_draws_array(res$draws))
 ```
 
+`nuts` warns if
+
+- transitions were divergent,
+- transitions reached `max_treedepth`,
+- the largest (split) Rhat is above 1.05.
+
 ## Options
 
 ```r

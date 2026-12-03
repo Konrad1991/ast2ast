@@ -40,7 +40,7 @@ tinytest::run_test_file("./inst/tinytest/test_sundials.R")
 tinytest::run_test_file("./inst/tinytest/test_jacobian_dsl.R")
 
 tinytest::run_test_file("./inst/tinytest/test_random.R")
-tinytest::run_test_file("./inst/tinytest/test_density.R")
+tinytest::run_test_file("./inst/tinytest/test_hessian.R")
 
 for (k in 1:200) tinytest::run_test_file("inst/tinytest/test_pmap.R")
 

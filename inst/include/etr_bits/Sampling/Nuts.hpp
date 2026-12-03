@@ -8,7 +8,9 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -537,6 +539,66 @@ struct Evaluator {
   }
 };
 
+// split-Rhat: every chain is cut in two halves, so one chain is enough
+inline double split_rhat(const nuts_result& res, std::size_t n_samples, std::size_t n_chains, std::size_t par) {
+  const std::size_t half = n_samples / 2;
+  const std::size_t n_halves = 2 * n_chains;
+  const double n = static_cast<double>(half);
+  VarianceEstimator between(1);
+  double within = 0.0;
+  for (std::size_t c = 0; c < n_chains; c++) {
+    for (std::size_t start : {std::size_t{0}, n_samples - half}) {
+      VarianceEstimator v(1);
+      for (std::size_t i = 0; i < half; i++) {
+        v.add({get_val(res.draws.get(start + i + n_samples * (c + n_chains * par)))});
+      }
+      within += v.m2[0] / (n - 1.0) / static_cast<double>(n_halves);
+      between.add(v.mean);
+    }
+  }
+  const double between_var = between.m2[0] / static_cast<double>(n_halves - 1);
+  return std::sqrt((n - 1.0) / n + between_var / within);
+}
+
+inline void warn_diagnostics(const nuts_result& res, int max_depth) {
+  const std::size_t ns = res.draws.dim[0];
+  const std::size_t nc = res.draws.dim[1];
+  const std::size_t n_par = res.draws.dim[2];
+  const std::string total = std::to_string(ns * nc);
+  // treedepth alone also counts trees that stopped early in the last doubling
+  const int full_tree = static_cast<int>((1u << max_depth) - 1u);
+  std::size_t n_div = 0;
+  std::size_t n_max = 0;
+  for (std::size_t i = 0; i < ns * nc; i++) {
+    if (get_val(res.divergent.get(i))) n_div++;
+    else if (get_val(res.n_leapfrog.get(i)) == full_tree) n_max++;
+  }
+  if (n_div > 0) {
+    raise_warning("nuts: " + std::to_string(n_div) + " of " + total +
+                  " transitions were divergent; raise target_accept or reparametrise the model");
+  }
+  if (n_max > 0) {
+    raise_warning("nuts: " + std::to_string(n_max) + " of " + total +
+                  " transitions reached max_treedepth; raise max_treedepth or reparametrise the model");
+  }
+  if (ns < 4) return;
+  double worst = 0.0;
+  std::size_t worst_par = 0;
+  for (std::size_t j = 0; j < n_par; j++) {
+    const double rhat = split_rhat(res, ns, nc, j);
+    if (rhat > worst) {
+      worst = rhat;
+      worst_par = j;
+    }
+  }
+  if (worst > 1.05) {
+    char value[32];
+    std::snprintf(value, sizeof(value), "%.2f", worst);
+    raise_warning("nuts: Rhat is " + std::string(value) + " for theta[[" + std::to_string(worst_par + 1) +
+                  "]] (should be below 1.05); the chains have not converged, use more iterations");
+  }
+}
+
 } // namespace nuts_detail
 
 template <typename VG, typename X, typename W, typename S, typename C, typename Seed>
@@ -613,6 +675,7 @@ inline nuts_result nuts_impl(const VG& vg, const X& theta0, const W& n_warmup, c
 #endif
   if (nthr <= 1) {
     for (std::size_t c = 0; c < nc; c++) run(c);
+    warn_diagnostics(res, st.max_depth);
     return res;
   }
 #ifndef STANDALONE_ETR
@@ -626,6 +689,7 @@ inline nuts_result nuts_impl(const VG& vg, const X& theta0, const W& n_warmup, c
   });
   flush_warnings(warns);
 #endif
+  warn_diagnostics(res, st.max_depth);
   return res;
 }
 

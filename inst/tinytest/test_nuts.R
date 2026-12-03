@@ -39,10 +39,28 @@ expect_identical(gauss_cpp(c(1, 1, 0.1), 1000L, 4L, 3L), r)
 # same seed -> same draws
 expect_identical(gauss_cpp(c(1, 1, 0.1), 1000L, 4L, 1L), r)
 
+# converged chains: no warning
+expect_silent(gauss_cpp(c(1, 1, 0.1), 1000L, 4L, 1L))
+
 # no warmup: the given step size is used as is
-r0 <- gauss_cpp(c(1, 1, 0.1), 0L, 1L, 1L)
+r0 <- suppressWarnings(gauss_cpp(c(1, 1, 0.1), 0L, 1L, 1L))
 expect_equal(r0$step_size, 1)
 expect_equal(c(r0$inv_metric), c(1, 1, 1))
+
+# --- warnings: max_treedepth and Rhat -------------------------------------------
+# tiny steps: the chain hardly moves
+slow <- function(theta0) {
+  argtypes(theta0 |> type(vec(double)))
+  log_post <- function(theta) {
+    argtypes(theta |> type(vec(double)))
+    returntype(double)
+    -0.5 * sum(theta^2)
+  }
+  nuts(log_post, theta0, 0L, 200L, 2L, 1L, nuts_options(max_treedepth = 2L, step_size = 0.01))
+}
+slow_cpp <- ast2ast::translate(slow)
+expect_warning(slow_cpp(c(3)), "of 400 transitions reached max_treedepth")
+expect_warning(slow_cpp(c(3)), "Rhat is .* for theta\\[\\[1\\]\\]")
 
 # --- data argument: normal with mean from data --------------------------------
 with_data <- function(theta0, data) {
@@ -80,7 +98,8 @@ ode_fail <- function(theta0) {
   }
   nuts(log_post, theta0, 200L, 500L, 1L, 1L)
 }
-r <- ast2ast::translate(ode_fail)(c(0))
+ode_fail_cpp <- ast2ast::translate(ode_fail)
+expect_warning(r <- ode_fail_cpp(c(0)), "of 500 transitions were divergent")
 expect_true(sum(r$divergent) > 0L)
 expect_true(all(is.finite(r$draws)))
 
