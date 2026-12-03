@@ -57,5 +57,13 @@ posterior::summarise_draws(
   posterior::as_draws_array(r$draws)
 )
 sum(r$divergent)
+
+library(brms)
+fit <- brm(
+  y ~ x,
+  data = cbind(y, x),
+  family = gaussian()
+)
+summary(fit)
 fit <- lm(y ~ x)
 c(coef(fit), log(sigma(fit)))

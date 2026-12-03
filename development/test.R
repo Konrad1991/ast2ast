@@ -9,7 +9,7 @@ install.packages(".", types = "source", repo = NULL)
 files <- list.files("~/Documents/ast2ast/inst/tinytest/", full.names = TRUE)
 invisible(lapply(files, tinytest::run_test_file))
 # or
-cl <- parallel::makeCluster(6)
+cl <- parallel::makeCluster(4)
 tinytest::run_test_dir("~/Documents/ast2ast/inst/tinytest", cluster = cl)
 parallel::stopCluster(cl)
 

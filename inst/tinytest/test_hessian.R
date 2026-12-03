@@ -271,14 +271,14 @@ f <- function(x, test) {
     r2 <- chol(a)
     r[[1L]] * r[[4L]] + r[[3L]]^2 + r2[[4L]] * r2[[3L]]
   }
-  det <- function(x) {
+  dt_intern <- function(x) {
     argtypes(x |> type(vec(double)))
     returntype(double)
     a <- matrix(x[1L:9L], 3L, 3L)
     det(a) * det(a) + exp(det(matrix(x[1L:4L], 2L, 2L)) / 10)
   }
   if (test == 1L) return(hessian(ch, x))
-  return(hessian(det, x))
+  return(hessian(dt_intern, x))
 }
 ch_r <- function(x) {
   r <- chol(crossprod(matrix(x[1:6], 3, 2)))

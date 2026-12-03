@@ -143,14 +143,14 @@ check_error(f, TRUE, "etr::Double",
 
 # Recurion works
 f <- function() {
-  factorial <- fn(
+  factorial_f <- fn(
     argtypes(a |> type(int) |> const()),
     return(int),
     {
-      if (a == 1L) return(a) else return(a*factorial(a - 1L))
+      if (a == 1L) return(a) else return(a*factorial_f(a - 1L))
     }
   )
-  return(factorial(10L))
+  return(factorial_f(10L))
 }
 fcpp <- ast2ast::translate(f)
 expect_equal(fcpp(), factorial(10))
