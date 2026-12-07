@@ -1,7 +1,7 @@
 #ifndef UNIROOT_ETR_HPP
 #define UNIROOT_ETR_HPP
 
-// uniroot_plain(f, lower, upper): root of f in [lower, upper], via Brent's
+// uniroot(f, interval, tol, maxiter[, data]): root of f in [lower, upper], via Brent's
 // method (bisection + inverse quadratic interpolation, safeguarded).
 // Requires f(lower) and f(upper) to have opposite sign. NA in either bound,
 // or an NA returned by f at any evaluated point, poisons the whole result --
@@ -134,6 +134,10 @@ inline Double uniroot_core(
     fa = fb;
     b = b + new_step;
     fb = eval(b); // do step to a new approximation
+    if (std::isnan(fb.val)) {
+      Maxit = Integer(-1);
+      return Double::NA();
+    }
 
     if ( (fb > Double(0.0) && fc > Double(0.0)) ||
          (fb < Double(0.0) && fc < Double(0.0)) ) {
@@ -150,33 +154,51 @@ inline Double uniroot_core(
   return b;
 }
 
-inline Double uniroot_plain(
-  Double ax, Double bx, Double fa, Double fb,
-  const std::function<Double(Double)>& f,
-  Double& Tol, Integer& Maxit) {
-  return uniroot_core(ax, bx, fa, fb, [&](Double x) { return f(x); }, Tol, Maxit);
+// Implicit function theorem: f(x(p), p) = 0 gives dx/dp = -(df/dp) / (df/dx),
+// so the iterations themselves are never differentiated.
+// NOTE: two Newton steps with a fixed slope. Reverse: the second one makes
+// hessian() exact. Forward: it removes the rounding error of the slope, which
+// is a difference of two dot parts.
+template<typename T, typename F>
+inline T uniroot_add_derivative(Double root, const F& f) {
+  if constexpr (IsDual<T>) {
+    const double slope = f(Dual(root.val, 1.0)).dot - f(Dual(root.val, 0.0)).dot;
+    ass<"uniroot: the derivative of f at the root is zero, the root is not differentiable">(slope != 0.0);
+    double dot = 0.0;
+    for (int step = 0; step < 2; step++) dot -= f(Dual(root.val, dot)).dot / slope;
+    return Dual(root.val, dot);
+  } else if constexpr (IsReverseDouble<T>) {
+    double slope = 0.0;
+    {
+      auto& tape = TAPE_INTERN;
+      TapeGuard guard(tape);
+      const ReverseDouble x = ReverseDouble::Var(root.val);
+      const ReverseDouble y = f(x);
+      if (y.id >= static_cast<int>(guard.start)) {
+        std::fill(tape.adj.begin() + static_cast<std::ptrdiff_t>(guard.start), tape.adj.end(), 0.0);
+        tape.adj[static_cast<std::size_t>(y.id)] = 1.0;
+        tape.reverse_range(tape.size(), guard.start);
+        slope = tape.adj[static_cast<std::size_t>(x.id)];
+      }
+    }
+    ass<"uniroot: the derivative of f at the root is zero, the root is not differentiable">(slope != 0.0);
+    ReverseDouble x(root);
+    for (int step = 0; step < 2; step++) x = x - f(x) / ReverseDouble(slope);
+    return x;
+  } else {
+    return root;
+  }
 }
 
-// f: (h, extra) -> double. `extra` is unconstrained (scalar, vector,
-// matrix, or a new_type struct) -- FunctionRegistry.R only rejects a
-// function or a string there, nothing else is checked at the R level; a
-// mismatch against f's own second parameter type just fails to compile.
 template<typename T>
-inline Double uniroot_plain(
-  Double ax, Double bx, Double fa, Double fb,
-  const std::function<Double(Double, T)>& f, const T& extra,
-  Double& Tol, Integer& Maxit) {
-  return uniroot_core(ax, bx, fa, fb, [&](Double x) { return f(x, extra); }, Tol, Maxit);
-}
-
 struct uniroot_result{
-  etr::Double root;
+  T root;
   etr::Double f_root;
   etr::Integer iter;
   etr::Double estim_prec;
 #ifndef STANDALONE_ETR
   explicit uniroot_result(SEXP arg) :
-    root(etr::SEXP2Scalar<etr::Double>(etr::checked_elt(arg, "root", 4, "uniroot_result"))),
+    root(etr::SEXP2Scalar<T>(etr::checked_elt(arg, "root", 4, "uniroot_result"))),
     f_root(etr::SEXP2Scalar<etr::Double>(etr::checked_elt(arg, "f_root", 4, "uniroot_result"))),
     iter(etr::SEXP2Scalar<etr::Integer>(etr::checked_elt(arg, "iter", 4, "uniroot_result"))),
     estim_prec(etr::SEXP2Scalar<etr::Double>(etr::checked_elt(arg, "estim_prec", 4, "uniroot_result"))) {}
@@ -202,10 +224,14 @@ struct uniroot_result{
   uniroot_result(uniroot_result&&) noexcept = default;
   uniroot_result& operator=(const uniroot_result&) = default;
   uniroot_result& operator=(uniroot_result&&) noexcept = default;
+  // needed by structs with a uniroot_result slot, see create_constructor_converting
+  template<typename Other>
+  uniroot_result(const uniroot_result<Other>& o) :
+    root(o.root), f_root(o.f_root), iter(o.iter), estim_prec(o.estim_prec) {}
 
   static uniroot_result NA() {
     uniroot_result r;
-    r.root = Double::NA();
+    r.root = T::NA();
     r.f_root = Double::NA();
     r.iter = Integer::NA();
     r.estim_prec = Double::NA();
@@ -213,7 +239,8 @@ struct uniroot_result{
   }
 };
 
-inline void print(const uniroot_result& x) {
+template<typename T>
+inline void print(const uniroot_result<T>& x) {
   PRINT_STREAM << "uniroot_result" << std::endl;
   PRINT_STREAM << "  root: " << x.root << std::endl;
   PRINT_STREAM << "  f_root: " << x.f_root << std::endl;
@@ -221,57 +248,47 @@ inline void print(const uniroot_result& x) {
   PRINT_STREAM << "  estim_prec: " << x.estim_prec << std::endl;
 }
 
-template<typename B> requires (IsArray<Decayed<B>>)
-inline uniroot_result uniroot(const std::function<Double(Double)>& f, const B& boundaries, Double tol, Integer maxit) {
-  uniroot_result res;
+// f: (x[, data]) -> double. `data` is unconstrained (scalar, vector, matrix,
+// or a new_type struct) and lets an equation depend on more than the variable
+// being solved for: fn() bodies in the DSL only see their own arguments and
+// other fn()s.
+template<typename T, typename... Data, typename B> requires (IsArray<Decayed<B>>)
+inline uniroot_result<T> uniroot(const std::function<T(T, Data...)>& f, const B& boundaries,
+                                 Double tol, Integer maxit, const Data&... data) {
+  const auto f_data = [&](const T& x) { return f(x, data...); };
+  const auto f_value = [&](Double x) {
+    if constexpr (IsReverseDouble<T>) {
+      TapeGuard guard(TAPE_INTERN);
+      return Double(f_data(T(x)));
+    } else {
+      return Double(f_data(T(x)));
+    }
+  };
+
+  uniroot_result<T> res;
   // TODO: argument extendInt of uniroot
   Double lower = boundaries.get(0);
   Double upper = boundaries.get(1);
 
-  if (lower.isNA() || upper.isNA()) return uniroot_result::NA();
+  if (lower.isNA() || upper.isNA()) return uniroot_result<T>::NA();
 
-  Double fa = f(lower);
-  Double fb = f(upper);
-  if (fa.isNA() || fb.isNA()) return uniroot_result::NA();
+  Double fa = f_value(lower);
+  Double fb = f_value(upper);
+  if (std::isnan(fa.val) || std::isnan(fb.val)) return uniroot_result<T>::NA();
   // Same check as R's own uniroot(): only bad if same strict sign -- a root
-  // exactly at one endpoint (product == 0) is fine, uniroot_plain returns
+  // exactly at one endpoint (product == 0) is fine, uniroot_core returns
   // it immediately itself. Unlike R's uniroot() (which errors here, left to
   // the caller's tryCatch), this returns NA gracefully instead of throwing
   // -- callers doing a per-datapoint root search in a loop (e.g. profiling
   // out a free-host concentration across a titration series) need a
   // not-bracketed point to just poison that one result, not abort the
   // whole translated function.
-  if (fa.val * fb.val > 0.0) return uniroot_result::NA();
+  if (fa.val * fb.val > 0.0) return uniroot_result<T>::NA();
 
-  res.root = uniroot_plain(lower, upper, fa, fb, f, tol, maxit);
-  res.f_root = f(res.root);
-  res.iter = maxit;
-  res.estim_prec = tol;
-  return res;
-}
-
-// Same as above, but f takes a second, arbitrarily-typed argument (see
-// uniroot_plain's T-overload) -- lets an equation depend on more than the
-// variable being solved for without a closure over reassigned outer
-// locals, which fn() bodies in the DSL don't support (they only see their
-// own arguments and other fn()s).
-template<typename T, typename B> requires (IsArray<Decayed<B>>)
-inline uniroot_result uniroot(const std::function<Double(Double, T)>& f, const B& boundaries,
-                               Double tol, Integer maxit, const T& extra) {
-  uniroot_result res;
-  // TODO: argument extendInt of uniroot
-  Double lower = boundaries.get(0);
-  Double upper = boundaries.get(1);
-
-  if (lower.isNA() || upper.isNA()) return uniroot_result::NA();
-
-  Double fa = f(lower, extra);
-  Double fb = f(upper, extra);
-  if (fa.isNA() || fb.isNA()) return uniroot_result::NA();
-  if (fa.val * fb.val > 0.0) return uniroot_result::NA();
-
-  res.root = uniroot_plain(lower, upper, fa, fb, f, extra, tol, maxit);
-  res.f_root = f(res.root, extra);
+  const Double root = uniroot_core(lower, upper, fa, fb, f_value, tol, maxit);
+  if (root.isNA()) return uniroot_result<T>::NA();
+  res.root = uniroot_add_derivative<T>(root, f_data);
+  res.f_root = f_value(root);
   res.iter = maxit;
   res.estim_prec = tol;
   return res;
@@ -279,7 +296,7 @@ inline uniroot_result uniroot(const std::function<Double(Double, T)>& f, const B
 
 // translated fns are functors: forward as the matching std::function
 template<typename F, typename... Rest> requires (!IsStdFunction<F>)
-inline uniroot_result uniroot(const F& f, const Rest&... rest) {
+inline auto uniroot(const F& f, const Rest&... rest) {
   return uniroot(as_std_function(f), rest...);
 }
 

@@ -1,0 +1,298 @@
+---
+format:
+  pdf:
+    number-sections: true
+    colorlinks: true
+    include-in-header:
+      text: \usepackage{framed}
+---
+
+
+## The idea
+
+- treat the models as statistical Bayesian models
+- $i = 1..n$: titration step (guest concentration $G[i]$, row of the signal matrix)
+- $m$: number of replicates
+- $j = 1..m$: replicate (column of the signal matrix)
+
+| $\theta$                            | Meaning                                      |
+|-------------------------------------|----------------------------------------------|
+| $\log K_{\text{ratio}}$             | $\log K_{a,\text{guest}} - \log K_{a,\text{dye}}$ |
+| $\log \sigma$                      | relative noise of the signal                 |
+| $\log f$                            | correction factor of $H_{total}$             |
+| $\log K_{a,\text{dye}}$             | binding constant of the dye                  |
+| $\bar{s}_{\text{free}}$             | mean of $\log s_{\text{free}}$               |
+| $\bar{s}_{\text{bound}}$            | mean of $\log s_{\text{bound}}$              |
+| $\log \tau_{\text{free}}$           | sd of $\log s_{\text{free}}$                 |
+| $\log \tau_{\text{bound}}$          | sd of $\log s_{\text{bound}}$                |
+| $\log s_{\text{free}}[1..m]$        | signal of the free dye per replicate         |
+| $\log s_{\text{bound}}[1..m]$       | signal of the host-dye complex per replicate |
+
+$\text{signal}[i, j] \sim N(\mu[i, j], \sigma \mu[i, j])$
+
+$H[i] = \text{root}(\text{FreeHost}(H, K_{a, \text{dye}}, K_{a, \text{guest}}, f H_{total}, D_{total}, G[i]))$
+
+- Constants are: $H_{total}$, $D_{total}$, and $G[i]$
+
+\begin{framed}
+FreeHost is:
+
+$HD[i] = \frac{D_{total} \cdot K_{a,\text{dye}} \cdot H[i]}{1 + K_{a,\text{dye}} \cdot H[i]}$
+
+$HG[i] = \frac{G[i] \cdot K_{a,\text{guest}} \cdot H[i]}{1 + K_{a,\text{guest}} \cdot H[i]}$
+
+$H[i] + HD[i] + HG[i] - f \cdot H_{total} = 0$
+\end{framed}
+
+$s_{\text{free}}[j] = I_0 + I_D \cdot D_{total}
+\sim \text{Log-N}(\bar{s}_{\text{free}}, \tau_{\text{free}})$
+
+$s_{\text{bound}}[j] = I_0 + I_{HD} \cdot D_{total}
+\sim \text{Log-N}(\bar{s}_{\text{bound}}, \tau_{\text{bound}})$
+
+- $I_0$, $I_D$ and $I_{HD}$ are not fitted: $D_{total}$ is constant,
+  thus only the sums $s_{\text{free}}$ and $s_{\text{bound}}$ change the
+  signal and many combinations of the $I$ values give the same
+  $\mu[i, j]$. They can be split afterwards with a fixed $I_0$
+  (e.g. a measured blank).
+
+\newpage
+
+\begin{framed}
+$x[i]$ is the fraction of dye bound to the host:
+
+$x[i] = \frac{HD[i]}{D_{total}}$
+
+Equilibrium of the dye:
+
+$K_{a,\text{dye}} = \frac{HD[i]}{H[i] \cdot D_{free}[i]}
+\Rightarrow D_{free}[i] = \frac{HD[i]}{K_{a,\text{dye}} \cdot H[i]}$
+
+Mass balance of the dye:
+
+$D_{total} = D_{free}[i] + HD[i]
+= HD[i] \cdot \frac{1 + K_{a,\text{dye}} \cdot H[i]}{K_{a,\text{dye}} \cdot H[i]}$
+
+Thus:
+
+$x[i] = \frac{HD[i]}{D_{total}} = \frac{K_{a, \text{dye}} \cdot H[i]}{1 + K_{a, \text{dye}} \cdot H[i]}$
+\end{framed}
+
+$\mu[i, j] = s_{\text{free}}[j] \cdot (1 - x[i]) + s_{\text{bound}}[j] \cdot x[i]$
+
+\newpage
+
+## The log posterior function
+
+- replaces the loss function of a classical fit
+- Bayes' theorem on the log scale:
+
+$\log p(\theta|data) = \log p(\theta) + \log p(data|\theta) - \log p(data)$
+
+- $p(data)$ does not depend on $\theta$, thus NUTS does not need it.
+  The function calculates:
+
+$\log p(\theta|data) = \log p(\theta) + \log p(data|\theta) + const$
+
+### The prior $\log p(\theta)$
+
+- the priors are independent, thus $\log p(\theta)$ is the sum of the
+  log prior densities of the single parameters:
+
+| Parameter                    | Prior                                                   |
+|------------------------------|---------------------------------------------------------|
+| $\log K_{a,\text{guest}}$    | $N(1, 4)$                                               |
+| $\sigma$                     | $Exp(10)$                                               |
+| $\bar{s}_{\text{free}}$      | $N(0, 2)$                                               |
+| $\bar{s}_{\text{bound}}$     | $N(0, 2)$                                               |
+| $\log \tau_{\text{free}}$    | $N(\log 0.1, 0.5)$                                      |
+| $\log \tau_{\text{bound}}$   | $N(\log 0.1, 0.5)$                                      |
+| $\log f$                     | $N(0, 0.1)$                                             |
+| $\log K_{a,\text{dye}}$      | $N(\log 17, 0.15)$, measured: 17 1/$\mu$M               |
+| $\log s_{\text{free}}[j]$    | $N(\bar{s}_{\text{free}}, \tau_{\text{free}})$          |
+| $\log s_{\text{bound}}[j]$   | $N(\bar{s}_{\text{bound}}, \tau_{\text{bound}})$        |
+
+- NUTS samples $\log K_{\text{ratio}}$, the prior is defined on
+  $\log K_{a,\text{guest}} = \log K_{a,\text{dye}} + \log K_{\text{ratio}}$.
+  IDA mainly determines the ratio of both binding constants:
+  sampling $\log K_{a,\text{guest}}$ directly is much slower.
+- NUTS samples $\log \sigma$, but the prior is defined on $\sigma$.
+  Thus, the log-Jacobian $\log \sigma$ of $\sigma = \exp(\log \sigma)$
+  is added.
+
+### The likelihood $\log p(data|\theta)$
+
+- the model described above: for each $\theta$ solve $H[i]$,
+  calculate $x[i]$ and $\mu[i, j]$
+- sum of the log densities of all measured signals:
+
+$$\log p(data|\theta) = \sum_{i=1}^{n} \sum_{j=1}^{m} \log N(\text{signal}[i, j] \mid \mu[i, j], \sigma \mu[i, j])$$
+
+\newpage
+
+## In practice
+
+```{r}
+#| echo: false
+dir <- "~/Documents/ast2ast/development/thermo"
+source(file.path(dir, "common.R"))
+source(file.path(dir, "ida.R"))
+source(file.path(dir, "summary.R"))
+source(file.path(dir, "plots.R"))
+source(file.path(dir, "loo.R"))
+source(file.path(dir, "species.R"))
+data_file <- "~/Documents/Thermosimfit/Paper/IDA.txt"
+```
+
+```{r}
+#| echo: false
+#| cache: true
+#| cache.extra: !expr tools::md5sum(c(file.path(dir, c("common.R", "ida.R")), data_file))
+ida_cpp <- ast2ast::translate(ida, thermo_types)
+
+# nuts with named parameters in the draws
+run <- function(model, start, data) {
+  result <- model(start, data, 4L, n_warmup, n_samples, seed)
+  dimnames(result$draws) <- list(NULL, NULL, names(start))
+  with_Ka_guest(result)
+}
+
+# --- IDA: paper data ---------------------
+lines <- readLines(data_file)
+lines <- lines[nzchar(lines)]
+d <- read.table(
+  text = lines[!grepl("var", lines)]
+)
+signal <- matrix(d[, 2], ncol = 3)
+data <- thermo_data(
+  signal, host = 4.3, dye = 6,
+  guest = d[seq_len(nrow(signal)), 1] * 1e6,
+  Ka_dye = 17
+)
+start <- ida_start(
+  m = 3, log_Ka_guest = log(100),
+  log_sigma = log(0.02),
+  log_signal_free_dye = -2,
+  log_signal_host_dye = 1.4,
+  log_Ka_dye = log(17)
+)
+n_warmup <- 3000L
+n_samples <- 6000L
+seed <- 1234L
+time <- system.time(
+  result <- run(ida_cpp, start, data)
+)
+```
+
+```{r}
+#| echo: false
+#| results: hide
+table <- report("IDA", result)
+loo <- check_k(result, data)
+k <- loo$diagnostics$pareto_k
+Ka <- table[table$variable == "Ka_guest", ]
+host <- quantile(
+  4.3 * exp(result$draws[, , "log_host_factor"]),
+  c(0.025, 0.5, 0.975)
+)
+```
+
+### Sampling
+
+- 4 chains, `r n_warmup` warmup and `r n_samples` draws each,
+  `r round(time[["elapsed"]], 1)` s
+- divergent transitions: `r sum(result$divergent)`
+  (should be 0)
+- leapfrog steps per draw: median `r median(result$n_leapfrog)`,
+  max `r max(result$n_leapfrog)`
+
+### Estimates
+
+- $K_{a,\text{guest}}$: `r signif(Ka$median * 1e6, 3)` 1/M
+  (95% interval: `r signif(Ka[["2.5%"]] * 1e6, 3)` to
+  `r signif(Ka[["97.5%"]] * 1e6, 3)` 1/M)
+- $f \cdot H_{total}$: `r signif(host[[2]], 3)` $\mu$M
+  (95% interval: `r signif(host[[1]], 3)` to
+  `r signif(host[[3]], 3)` $\mu$M)
+
+```{r}
+#| echo: false
+knitr::kable(
+  table, row.names = FALSE,
+  caption = "Posterior summary, natural scale (Ka in 1/uM)"
+)
+```
+
+- median, 2.5%, 97.5%: the parameter lies with 95% probability
+  between 2.5% and 97.5%
+- Rhat: agreement of the chains, should be < 1.01
+- ess_bulk, ess_tail: number of effectively independent draws,
+  should be > 400
+
+### Model check
+
+```{r}
+#| echo: false
+#| fig-width: 8
+#| fig-height: 7
+#| out-width: 100%
+#| fig-cap: "Traces of the chains."
+plot_traces(result, data)
+```
+
+- traces: all chains overlap, no trends
+
+```{r}
+#| echo: false
+#| fig-width: 8
+#| fig-height: 7
+#| out-width: 100%
+#| fig-cap: "Residuals at the posterior median."
+plot_diagnostics(result, data)
+```
+
+- residuals: within $\pm 2$ (dotted lines)
+- top, constant noise? the spread does not change with the
+  fitted signal
+- middle, independent noise? no runs above or below 0 along
+  the titration
+- bottom, normal noise? the points lie on the line $y = x$
+
+Leave-one-out check: largest Pareto $k$ is `r round(max(k), 2)`,
+`r sum(k > 0.7)` of `r length(k)` data points have $k > 0.7$
+(a data point with $k > 0.7$ influences the fit too much).
+
+\newpage
+
+## Extending the model
+
+```{=latex}
+\begin{framed}
+```
+
+**Every known uncertainty can be part of the model.** It enters as a
+parameter with a prior, and its uncertainty is propagated into
+$K_{a,\text{guest}}$. A classical fit ignores it or fixes it.
+
+- Already shown: the host concentration is only known to about
+  10%, thus $f$ with $\log f \sim N(0, 0.1)$. $K_{a,\text{dye}}$ is
+  only known to about 15%, thus $\log K_{a,\text{dye}} \sim N(\log 17, 0.15)$.
+- Proposal: the replicates are measured at different temperatures
+  $T[j]$.
+  * $K_a$ depends on the temperature (van 't Hoff):
+    $\log K_{a,\text{guest}}[j] = \log K_{a,\text{ref}} - \frac{\Delta H}{R} \left(\frac{1}{T[j]} - \frac{1}{T_{ref}}\right)$
+    with the new parameter $\Delta H$.
+  * The intensities depend on the temperature: a part of the
+    variance between the replicates is explained by $T[j]$:
+    $\log s_{\text{free}}[j] \sim N(\bar{s}_{\text{free}} + \beta \cdot (T[j] - \bar{T}), \tau_{\text{free}})$
+- Limits:
+  * $K_{a,\text{dye}}$ depends on the temperature as well:
+    a second van 't Hoff term with its own $\Delta H_{\text{dye}}$.
+  * One temperature per day: temperature and day effects
+    (e.g. fresh solutions) cannot be separated.
+  * Three temperatures give wide intervals for $\Delta H$ and
+    $\beta$.
+
+```{=latex}
+\end{framed}
+```

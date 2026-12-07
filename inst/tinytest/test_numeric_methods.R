@@ -12,8 +12,17 @@ TU_uniroot <- function(test, interval) {
     return(double),
     return(x^2 - 4)
   )
+  # NaN at x = 0.5
+  gap <- function(x) {
+    argtypes(x |> type(double))
+    returntype(double)
+    (x - 0.5)^2 / (x - 0.5)
+  }
   if (test == 1L) {
     res <- uniroot(g, interval, 1e-10, 1000)
+    return(res$root)
+  } else if (test == 4L) {
+    res <- uniroot(gap, interval, 1e-10, 1000)
     return(res$root)
   } else if (test == 2L) {
     res <- uniroot(g, interval, 1e-10, 1000)
@@ -40,6 +49,10 @@ check_uniroot_case(c(-10, 0), "case2")
 check_uniroot_case(c(1.9, 10), "case3")
 # case 4: root close to the upper bound
 check_uniroot_case(c(-10, -1.9), "case4")
+
+# f returns NaN at a bound / during the iterations: NA instead of an error
+expect_true(is.na(fu(4L, c(0.5, 1))))
+expect_true(is.na(fu(4L, c(0, 1))))
 
 # printing a uniroot_result
 out <- capture.output(fu(2L, c(0, 10)))

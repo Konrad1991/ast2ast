@@ -1,0 +1,22 @@
+pandoc: 3.7.0.2
+pkgdown: 2.2.1
+pkgdown_sha: ~
+articles:
+  CheatSheet: CheatSheet.html
+  DetailedDocumentation: DetailedDocumentation.html
+  DifferencesToR: DifferencesToR.html
+  FAQ: FAQ.html
+  Hessians: Hessians.html
+  InformationForPackageAuthors: InformationForPackageAuthors.html
+  InnerFunctionsAndTypes: InnerFunctionsAndTypes.html
+  Jacobians: Jacobians.html
+  Layouts: Layouts.html
+  MemoryModel: MemoryModel.html
+  RandomNumbers: RandomNumbers.html
+  Sampling: Sampling.html
+  TinyStates: TinyStates.html
+  WhatChanged: WhatChanged.html
+last_built: 2026-12-07T16:36Z
+urls:
+  reference: https://konrad1991.github.io/ast2ast/reference
+  article: https://konrad1991.github.io/ast2ast/articles

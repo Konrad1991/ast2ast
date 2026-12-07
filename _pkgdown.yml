@@ -1,0 +1,60 @@
+url: https://konrad1991.github.io/ast2ast/
+
+template:
+  bootstrap: 5
+
+destination: docs
+
+home:
+  title: "ast2ast: translate R functions to C++ (on CRAN)"
+  description: >
+    ast2ast compiles a type-annotated R function to C++ and returns an R
+    function or an external pointer. Includes forward and reverse automatic
+    differentiation, ODE/DAE solvers (cvode, ida), optimisers and a NUTS
+    sampler. Install with install.packages("ast2ast").
+
+navbar:
+  structure:
+    left: [intro, cheatsheet, reference, articles, faq]
+    right: [search, github]
+  components:
+    cheatsheet:
+      text: Cheat sheet
+      href: articles/CheatSheet.html
+    faq:
+      text: FAQ
+      href: articles/FAQ.html
+
+reference:
+  - title: Translation
+    contents:
+      - translate
+      - make_package
+
+articles:
+  - title: Start here
+    navbar: Start here
+    contents:
+      - CheatSheet
+      - FAQ
+      - WhatChanged
+      - DifferencesToR
+  - title: Language
+    navbar: Language
+    contents:
+      - DetailedDocumentation
+      - MemoryModel
+      - InnerFunctionsAndTypes
+      - Layouts
+  - title: Derivatives, solvers and sampling
+    navbar: Derivatives, solvers and sampling
+    contents:
+      - Jacobians
+      - Hessians
+      - TinyStates
+      - Sampling
+      - RandomNumbers
+  - title: Package authors
+    navbar: Package authors
+    contents:
+      - InformationForPackageAuthors

@@ -35,6 +35,8 @@ changes in ast2ast version 1.2
   failure inside `f` (`cvode`, `ida`) counts as divergent transition. Warns about
   divergent transitions, `max_treedepth` and a large Rhat. `$draws`
   fits `posterior::as_draws_array()`. See the vignette "Bayesian sampling with nuts".
+- `uniroot` is differentiable in all AD modes (`jacobian`, `gradient`, `hessian`,
+  `nuts`, `translate(derivative = ...)`) with respect to `data`, not `interval`.
 - Random numbers without global state: `e <- mersenne_twister(seed)`,
   `d <- normal(e, mean, sd)` / `uniform(e, min, max)` and `draw(d, n)` give
   the same numbers as `set.seed(seed)` + `rnorm` / `runif`. A distribution owns

@@ -40,7 +40,10 @@ lm_nuts <- function(theta0, data) {
     log_posterior
   }
 
-  nuts(log_post, theta0, 1000L, 1000L, 4L, 42L, nuts_options(), data)
+  nuts(
+    log_post, theta0, 1000L, 2000L, 4L, 42L,
+    nuts_options(n_threads = 4L), data
+  )
 }
 fcpp <- translate(lm_nuts, types_f = types_f)
 
@@ -48,7 +51,10 @@ set.seed(1234)
 x <- rnorm(100)
 y <- 1.5 + 2 * x + rnorm(100, sd = 0.7)
 d <- structure(list(y = y, x = x), class = "Data")
-r <- fcpp(c(0, 0, 0), d)
+time <- system.time(
+  r <- fcpp(c(0, 0, 0), d)
+)
+print(time[["elapsed"]])
 
 dimnames(r$draws) <- list(
   NULL, NULL, c("a", "b", "log_sigma")
@@ -59,11 +65,27 @@ posterior::summarise_draws(
 sum(r$divergent)
 
 library(brms)
+# 0 + Intercept: brms centers x otherwise and
+# the prior would not be on a itself
 fit <- brm(
-  y ~ x,
-  data = cbind(y, x),
-  family = gaussian()
+  y ~ 0 + Intercept + x,
+  data = data.frame(y, x),
+  family = gaussian(),
+  prior = c(
+    prior(normal(0, 10), class = "b"),
+    prior(exponential(1), class = "sigma")
+  ),
+  warmup = 1000,
+  iter = 3000,
+  chains = 4,
+  cores = 4,
+  init = 0,
+  seed = 42
 )
+t_chain <- rowSums(
+  rstan::get_elapsed_time(fit$fit)
+)
+max(t_chain)
 summary(fit)
 fit <- lm(y ~ x)
 c(coef(fit), log(sigma(fit)))

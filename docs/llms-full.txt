@@ -1,0 +1,3199 @@
+# ast2ast: full documentation for LLMs
+
+> Current version on CRAN. Install with
+> install.packages("ast2ast").
+> Versions <= 0.3.2 used a different API
+> (types_of_args, return_type, reference);
+> see 'What changed since 0.3'.
+
+
+<!-- source: docs/index.md -->
+# ast2ast
+
+**Write a function in R. Get a compiled C++ function back — with
+automatic differentiation and bounds checking kept on.**
+
+`ast2ast` takes an ordinary R function, infers a static type for every
+variable, and generates C++ that is compiled and handed back to you as
+either a callable R function or an external pointer for use from other
+C/C++ code. It is meant for the code you call *a lot* — ODE right-hand
+sides, likelihoods, optimiser objectives, simulation kernels — where R’s
+per-call overhead is the bottleneck.
+
+Unlike a black-box JIT, the generated code is explicit and readable,
+out-of-bounds access is caught at runtime with the originating R source
+line, and forward- and reverse-mode automatic differentiation are built
+in.
+
+## Installation
+
+ast2ast is on CRAN:
+
+``` r
+install.packages("ast2ast")
+```
+
+After version 0.3.2 it was archived on CRAN for a while; it has been
+back since version 1.0 (14/09/2026). Code written for 0.3.x does not
+work with 1.x; see
+[`vignette("WhatChanged")`](https://konrad1991.github.io/ast2ast/articles/WhatChanged.md).
+
+Development version (only needed for unreleased changes):
+
+``` r
+# install.packages("remotes")
+remotes::install_github("Konrad1991/ast2ast")
+```
+
+`ast2ast` compiles C++ at runtime, so a working toolchain is required:
+Rtools on Windows, the usual `r-base-dev` / Xcode command-line tools
+elsewhere.
+
+## Example: the Mandelbrot set
+
+The escape-time loop is exactly the kind of thing you would write in R
+and then wait for. `ast2ast` has no complex type, so `z = a + b*i` is
+carried as two doubles.
+
+``` r
+library(ast2ast)
+
+mandelbrot <- function(nx, ny, xmin, xmax, ymin, ymax, maxiter) {
+  argtypes(
+    nx      |> type(int),
+    ny      |> type(int),
+    xmin    |> type(double),
+    xmax    |> type(double),
+    ymin    |> type(double),
+    ymax    |> type(double),
+    maxiter |> type(int)
+  )
+  out <- matrix(0L, ny, nx)
+  dx <- (xmax - xmin) / (nx - 1L)
+  dy <- (ymax - ymin) / (ny - 1L)
+  for (j in 1L:nx) {
+    cx <- xmin + (j - 1L) * dx
+    for (i in 1L:ny) {
+      cy <- ymin + (i - 1L) * dy
+      a <- 0.0
+      b <- 0.0
+      k <- 0L
+      while (k < maxiter) {
+        a2 <- a * a
+        b2 <- b * b
+        if (a2 + b2 > 4.0) break
+        b <- 2.0 * a * b + cy
+        a <- a2 - b2 + cx
+        k <- k + 1L
+      }
+      out[i, j] <- k
+    }
+  }
+  return(out)
+}
+
+mb <- translate(mandelbrot)   # compiled C++, callable from R
+
+p <- list(nx = 1200L, ny = 900L, xmin = -2.5, xmax = 1.0,
+          ymin = -1.25, ymax = 1.25, maxiter = 500L)
+M <- do.call(mb, p)
+
+pal <- colorRampPalette(c("#000428", "#004e92", "#43cea2", "#f9d423", "#ffffff"))(256)
+op <- par(mar = c(0, 0, 0, 0))
+image(t(sqrt(M)), col = pal, axes = FALSE, useRaster = TRUE)
+par(op)
+```
+
+![Mandelbrot set rendered from the translated
+function](reference/figures/mandelbrot.png)
+
+Mandelbrot set rendered from the translated function
+
+Note the `L` in `1200L` and `500L`: `int` arguments need integer input,
+`mb(1200, ...)` is an error. More differences to R (no recycling, no
+access to the enclosing environment, `Inf`/`NaN`/`NA`) are listed in
+[`vignette("DifferencesToR")`](https://konrad1991.github.io/ast2ast/articles/DifferencesToR.md).
+
+Same source, same result, timed against plain R:
+
+``` r
+# the untranslated function, with the argtypes() line removed so R can run it
+mb_R <- mandelbrot
+body(mb_R) <- as.call(as.list(body(mandelbrot))[-2])
+
+small <- list(nx = 200L, ny = 200L, xmin = -2.2, xmax = 0.8,
+              ymin = -1.3, ymax = 1.3, maxiter = 120L)
+
+stopifnot(identical(do.call(mb, small), do.call(mb_R, small)))
+
+microbenchmark::microbenchmark(
+  ast2ast = do.call(mb,   small),
+  R       = do.call(mb_R, small)
+)
+#> Unit: milliseconds
+#>     expr     min      lq    mean  median      uq     max neval
+#>  ast2ast    3.13    3.21    3.33    3.32    3.43    3.83   100
+#>        R  151.86  154.30  155.13  155.17  155.76  160.52   100
+```
+
+About 47x faster on this grid, computing the identical result.
+
+## Automatic differentiation
+
+Set `derivative = "reverse"` (or `"forward"`) and call `deriv(y, x)`
+inside the function to get the Jacobian of `y` with respect to `x`. No
+expression graph to assemble by hand.
+
+``` r
+f <- function(y, x) {
+  argtypes(
+    y |> type(vec(double)),
+    x |> type(vec(double))
+  )
+  y[[1L]] <- x[[1L]] * x[[2L]]
+  y[[2L]] <- x[[1L]] + x[[2L]] * x[[2L]]
+  return(deriv(y, x))
+}
+
+jac <- translate(f, derivative = "reverse")
+
+jac(c(0, 0), c(2, 3))
+#>      [,1] [,2]
+#> [1,]    3    2
+#> [2,]    1    6
+```
+
+Reverse mode runs on a flat tape and works through the linear algebra —
+`chol`, `solve`, `crossprod`, `backsolve` / `forwardsolve`, `get_diag` —
+so a Gaussian log-likelihood gradient comes straight out of one
+Cholesky.
+
+## In the wild
+
+[thermosimfit](https://github.com/ComPlat/Thermosimfit)
+(binding-isotherm fitting) has an ast2ast-compiled engine for its full
+fitting pipeline — grid search, root finding, non-negative least squares
+— that runs ~100x faster than the pure-R path and produces bit-identical
+fits.
+
+## Why ast2ast
+
+- **R syntax, C++ speed.** Write the loop in R; skip the rewrite-in-C++
+  step, the build system, and the debugging round trip.
+- **Derivatives included.** Forward and reverse mode, through control
+  flow and through dense linear algebra.
+- **Safety left on.** Out-of-bounds subsetting is an error, not a silent
+  bad read, and the message names the R line that failed.
+- **Callable both ways.** Get an R function, or an `XPtr` to drop into a
+  C/C++ ODE solver or optimiser.
+
+## What is supported
+
+- **Data:** scalars, vectors, matrices, n-dimensional arrays; `vector` /
+  `matrix` / `array` / `rep` / `numeric` / `integer` / `logical` / `c` /
+  `:`; `[`, `[[`, `at()`.
+- **Control flow:** `for` / `while` / `repeat`, `if` / `else if` /
+  `else`, [`break`](https://rdrr.io/r/base/Control.html) /
+  [`next`](https://rdrr.io/r/base/Control.html), `return`, `stop`.
+- **Operators:** `+ - * / ^ %% %/%`, all comparisons, `& | && || !`.
+- **Elementwise / reductions:** the `Math` group (`sin`, `exp`, `log`,
+  `sqrt`, `floor`, `round`, …), `sum`, `prod`, `mean`, `min`, `max`,
+  `which.min` / `which.max`, `cumsum`, `sort`, `rev`, `colSums` /
+  `rowSums` / `colMeans` / `rowMeans`, `ifelse`.
+- **Linear algebra:** `t`, `%*%`, `chol`, `solve`, `crossprod` /
+  `tcrossprod`, `backsolve` / `forwardsolve`, `diag` / `get_diag`,
+  `rbind` / `cbind`.
+- **Numerics:** `uniroot`, `nnls`, `lbfgsb`, `pso`, `jacobian`,
+  Catmull–Rom interpolation via `cmr`.
+- **Functionals:** `map`, `pmap` (parallel `map`), `Reduce`, `Filter`,
+  `apply` (each takes an `fn()`).
+- **Types:** static, inferred, optionally annotated with `type()`;
+  user-defined structs via `new_type()` / `slots()`; inner functions as
+  first-class typed values via `fn()`.
+
+Not supported: R’s dynamic typing, `NULL`, complex numbers, character
+data, S3/S4 dispatch, and recycling of mismatched lengths. The full
+reference is in
+[`?translate`](https://konrad1991.github.io/ast2ast/reference/translate.md)
+and the vignettes.
+
+## Documentation
+
+- Package website: <https://konrad1991.github.io/ast2ast/>
+- Cheat sheet:
+  [`vignette("CheatSheet")`](https://konrad1991.github.io/ast2ast/articles/CheatSheet.md),
+  FAQ:
+  [`vignette("FAQ")`](https://konrad1991.github.io/ast2ast/articles/FAQ.md)
+- For LLMs: <https://konrad1991.github.io/ast2ast/llms.txt> and
+  <https://konrad1991.github.io/ast2ast/llms-full.txt>
+- [`?translate`](https://konrad1991.github.io/ast2ast/reference/translate.md)
+  for the full argument reference and the supported-language list
+- `vignette(package = "ast2ast")` for the language reference, the guide
+  for package authors, and the inner-functions / custom-types guide
+- *useR! 2022* talk: <https://www.youtube.com/watch?v=5NDPOLunQTA>
+
+## Contributing
+
+Bug reports, feature requests, and pull requests are welcome via the
+[issue tracker](https://github.com/Konrad1991/ast2ast/issues). Please
+see the Code of Conduct.
+
+## License
+
+GPL-3.
+
+<!-- source: docs/articles/CheatSheet.md -->
+# Cheat sheet
+
+ast2ast (version \>= 1.0, on CRAN) translates an R function to C++ and
+compiles it. Install with `install.packages("ast2ast")`; a C++20
+toolchain is needed (Rtools on Windows, Xcode command-line tools on
+macOS).
+
+## Translate
+
+``` r
+f <- function(x, n) {
+  argtypes(
+    x |> type(vec(double)),
+    n |> type(int)
+  )
+  returntype(double)        # optional
+  s <- 0
+  for (i in 1L:n) s <- s + x[[i]]
+  return(s)
+}
+fcpp <- translate(f)
+fcpp(c(1, 2, 3), 3L)        # 3L, not 3
+```
+
+``` r
+translate(f,
+  types_f    = NULL,        # function declaring new_type / layouts
+  output     = "R",         # or "XPtr" (external pointer for C++)
+  derivative = NULL,        # or "forward" / "reverse"
+  verbose    = FALSE,       # print compiler output
+  getsource  = FALSE,       # TRUE: return the C++ code, no compile
+  debug      = TRUE         # FALSE: no R line in runtime errors
+)
+make_package(files, entry_points, package_dir = ".")  # into a package
+```
+
+## Types
+
+| Annotation | Meaning |
+|----|----|
+| `type(double)`, `type(int)`, `type(logical)` | scalar |
+| `type(vec(double))` | vector |
+| `type(mat(double))` | matrix |
+| `type(array(double))` | n-dimensional array |
+| `type(borrow_vec(double))` | R argument without copy; changes visible in R |
+| `\|> const()` | read-only |
+| `\|> ref()` | inner function argument by reference |
+| `type(Point)` | struct declared with `new_type()` in `types_f` |
+| `type(collection(Point))` | vector of structs |
+| `type(named_vec(State))` | vector with names from `new_layout()` |
+| `type(fn(...))` | function as value |
+
+- Also `borrow_mat(double)`, `borrow_array(double)`.
+- First statement: `argtypes(...)`; without it every argument is
+  `mat(double)`.
+- Local variables: inferred; annotate with `x |> type(vec(int))`.
+- Types are static: a variable cannot change its type.
+- Scalars are real scalars, not length-1 vectors.
+
+## Differences to R
+
+- No access to the enclosing environment: pass everything as argument.
+- No recycling: `c(1, 2, 3, 4) + c(10, 20)` is an error.
+- `int` arguments need integers: `f(3L)`, and `1L:n` in loops.
+- `Inf`, `NaN`, `NA` only inside [`c()`](https://rdrr.io/r/base/c.html):
+  `y <- c(-Inf)`.
+- Subsetting keeps dimensions (as `drop = FALSE`).
+- Not supported: `NULL`, strings (except names), complex numbers, lists
+  (use `new_type`), S3/S4, `...`, environments, `<<-`, calls to R
+  functions or packages.
+
+See
+[`vignette("DifferencesToR")`](https://konrad1991.github.io/ast2ast/articles/DifferencesToR.md).
+
+## Supported
+
+- **Control flow:** `for`, `while`, `repeat`, `if`/`else`,
+  [`break`](https://rdrr.io/r/base/Control.html),
+  [`next`](https://rdrr.io/r/base/Control.html), `return`, `stop`,
+  `print`
+- **Allocation:** `vector`, `numeric`, `integer`, `logical`, `matrix`,
+  `array`, `rep`, `c`, `:`, `seq_len`, `seq_along`
+- **Subsetting:** `[`, `[[`, `at()`, `$` (structs)
+- **Info:** `length`, `dim`, `nrow`, `ncol`, `is.na`, `is.nan`,
+  `is.finite`, `is.infinite`
+- **Math:** `+ - * / ^ %% %/%`, comparisons, `& | && || !`, `sin` …
+  `tanh`, `sqrt`, `abs`, `sign`, `exp`, `log`, `floor`, `ceiling`,
+  `trunc`, `round`
+- **Reductions:** `sum`, `prod`, `mean`, `min`, `max`, `which`,
+  `which.min`, `which.max`, `all`, `any`, `cumsum`, `rev`, `sort`,
+  `colSums`, `rowSums`, `colMeans`, `rowMeans`, `ifelse`
+- **Casts:** `as.numeric`, `as.integer`, `as.logical`
+- **Linear algebra:** `t`, `%*%`, `crossprod`, `tcrossprod`, `solve`,
+  `chol`, `det`, `backsolve`, `forwardsolve`, `diag`, `get_diag`,
+  `rbind`, `cbind`
+- **Functionals:** `map(f, x, ...)`, `pmap(f, ncores, x, ...)`,
+  `Reduce(f, x)`, `Filter(f, x)`, `apply(f, MARGIN, x)` (function first)
+- **Numerics:** `uniroot`, `nnls`, `lbfgsb`, `pso`, `cmr` (spline)
+- **ODE/DAE:** `cvode`, `ida`, `cvode_options`, `ida_options`
+- **Random numbers:** `mersenne_twister`, `normal`, `uniform`, `draw`,
+  `sample`, `sample_int`, `dnorm`, `dunif`
+- **Sampling:** `nuts`, `nuts_options`
+
+## Inner functions
+
+``` r
+f <- function(x) {
+  argtypes(x |> type(vec(double)))
+  sq <- function(a) {
+    argtypes(a |> type(double) |> const())
+    returntype(double)       # required for inner functions
+    a * a
+  }
+  return(map(sq, x))
+}
+```
+
+- A non-`const()` parameter only accepts a bare variable, not `x + 1`.
+- Inner functions can call each other and recurse.
+- The older form `sq <- fn(argtypes(...), return(double), { ... })`
+  still works.
+
+## Structs and layouts
+
+``` r
+types_f <- function() {
+  new_type(Point, slots(x |> type(double), y |> type(double)))
+  new_layout(State, double, names = c("prey", "pred"))
+}
+f <- function(p, s) {
+  argtypes(p |> type(Point), s |> type(named_vec(State)))
+  return(p$x + s[["pred"]])
+}
+fcpp <- translate(f, types_f = types_f)
+fcpp(structure(list(x = 1, y = 2), class = "Point"),
+     c(prey = 3, pred = 4))
+```
+
+## Derivatives
+
+| Function | Result | Needs `translate(derivative = )` |
+|----|----|----|
+| `jacobian(f, x[, data])` | m x n Jacobian | `"forward"` or `"reverse"` |
+| `jacobian_sparse(f, x, colouring = )` | sparse Jacobian | `"forward"` |
+| `jacobian_banded(f, x, colouring = )` | banded Jacobian | `"forward"` |
+| `gradient(f, x[, data])` | gradient of scalar `f` | no (`f` a named inner function) |
+| `value_and_gradient(f, x[, data])` | `$value`, `$gradient` | no |
+| `hessian(f, x[, data])` | Hessian | no |
+| `hvp(f, x, v[, data])` | Hessian times `v` | no |
+| `deriv(y, x)` | Jacobian of `y` w.r.t. `x` | `"reverse"` |
+| `seed(x, i)`, `get_dot(y)`, `unseed(x, i)` | forward mode by hand | `"forward"` |
+
+``` r
+g <- function(x) {
+  argtypes(x |> type(vec(double)))
+  rosen <- function(x) {
+    argtypes(x |> type(vec(double)))
+    returntype(double)
+    100 * (x[[2L]] - x[[1L]]^2)^2 + (1 - x[[1L]])^2
+  }
+  return(gradient(rosen, x))
+}
+translate(g)(c(1, 2))
+```
+
+## ODE / DAE
+
+``` r
+f <- function(theta, times) {
+  argtypes(theta |> type(vec(double)), times |> type(vec(double)))
+  rhs <- function(t, y, ydot, p) {
+    argtypes(
+      t    |> type(double) |> ref(),
+      y    |> type(borrow_vec(double)) |> ref(),
+      ydot |> type(borrow_vec(double)) |> ref(),
+      p    |> type(vec(double)) |> ref()
+    )
+    returntype(void)
+    ydot[[1L]] <- -p[[1L]] * y[[1L]]
+  }
+  return(cvode(rhs, c(1), times, theta, cvode_options(reltol = 1e-8)))
+}
+```
+
+- `cvode(rhs, y0, times, params, options, jac)` returns a
+  `length(times) x length(y0)` matrix.
+- `ida(res, y0, yp0, times, params, id, options, jac)`; residual
+  `res(t, y, yp, r, p)`.
+- Differentiable w.r.t. `y0` and `params` (forward or adjoint
+  sensitivities, `cvode_options(sensitivity = "auto")`).
+
+## Optimisation, roots, sampling
+
+``` r
+uniroot(f, interval, tol, maxiter[, data])  # $root $f_root $iter $estim_prec
+nnls(A, b)
+lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm[, data])  # $par $value
+pso(f, lower, upper, ngen, npop, error_threshold, global, seed[, data])
+nuts(f, theta0, n_warmup, n_samples, n_chains, seed,
+     nuts_options()[, data])                 # $draws, $divergent, ...
+```
+
+## Random numbers
+
+``` r
+e <- mersenne_twister(42L)
+d <- normal(e, 0, 1)
+x <- draw(d, 10L)     # same as set.seed(42); rnorm(10)
+```
+
+No global seed; pass engines and distributions to inner functions with
+`ref()`.
+
+## More
+
+[`?translate`](https://konrad1991.github.io/ast2ast/reference/translate.md),
+[`vignette("FAQ")`](https://konrad1991.github.io/ast2ast/articles/FAQ.md),
+[`vignette("DetailedDocumentation")`](https://konrad1991.github.io/ast2ast/articles/DetailedDocumentation.md),
+[`vignette("MemoryModel")`](https://konrad1991.github.io/ast2ast/articles/MemoryModel.md),
+<https://konrad1991.github.io/ast2ast/>.
+
+<!-- source: docs/articles/FAQ.md -->
+# FAQ
+
+## Installation
+
+**Is ast2ast on CRAN?** Yes. `install.packages("ast2ast")`. It was
+archived after 0.3.2 and is back since 1.0 (14/09/2026). See
+[`vignette("WhatChanged")`](https://konrad1991.github.io/ast2ast/articles/WhatChanged.md).
+
+**Do I need to install it from GitHub?** No. Only for unreleased
+changes: `remotes::install_github("Konrad1991/ast2ast")`.
+
+**What do I need besides R?** A C++20 compiler: Rtools on Windows, Xcode
+command-line tools on macOS, `r-base-dev` on Linux. ast2ast compiles at
+runtime.
+
+**My code from an older answer uses `types_of_args` / `return_type` /
+`reference`.** That is the 0.3.x API, removed in 1.0. Use `argtypes()`
+and `returntype()` inside the function; see
+[`vignette("WhatChanged")`](https://konrad1991.github.io/ast2ast/articles/WhatChanged.md).
+
+## Writing functions
+
+**How do I declare argument types?** First statement of the body:
+
+``` r
+f <- function(x, n) {
+  argtypes(x |> type(vec(double)), n |> type(int))
+  ...
+}
+```
+
+Without `argtypes()` every argument is a double matrix.
+
+**“Type mismatch for ‘n’: expected integer, got double”** Pass `3L`, not
+`3`. Inside the function write `1L:n`.
+
+**“Found uninitialized variable: k”** The function cannot see global
+variables. Pass `k` as argument.
+
+**“encountered non-conformable arrays”** No recycling: both vectors need
+the same length, or one is a scalar.
+
+**“Found unallowed base type Inf”** Write `c(Inf)` instead of `Inf`.
+
+**Can I call other R functions or packages?** No. Only the supported
+functions
+([`?translate`](https://konrad1991.github.io/ast2ast/reference/translate.md),
+[`vignette("CheatSheet")`](https://konrad1991.github.io/ast2ast/articles/CheatSheet.md)).
+Write helpers as inner functions.
+
+**Can I use lists, strings, `NULL`, S3 classes?** No. Use `new_type()`
+for structs and `new_layout()` for names.
+
+**How do I write an inner function?** A plain R function with
+`argtypes()` and `returntype()`:
+
+``` r
+sq <- function(a) {
+  argtypes(a |> type(double) |> const())
+  returntype(double)
+  a * a
+}
+```
+
+**Why can’t I call `g(x + 1)`?** Non-`const()` parameters are references
+and need a variable. Mark the parameter `const()`.
+
+**Why does a subset keep its dimensions?** ast2ast does not drop
+dimensions, like `drop = FALSE` in R.
+
+**How do I avoid copies of large arguments?** `borrow_vec()` /
+`borrow_mat()` for arguments from R, `ref()` for inner functions. See
+[`vignette("MemoryModel")`](https://konrad1991.github.io/ast2ast/articles/MemoryModel.md).
+
+**How do I see the generated C++?** `translate(f, getsource = TRUE)`.
+
+## Derivatives
+
+**How do I get a gradient?** `gradient(f, x)` with `f` a named inner
+function returning a double. No `derivative` argument needed. See
+[`vignette("CheatSheet")`](https://konrad1991.github.io/ast2ast/articles/CheatSheet.md).
+
+**Jacobian?** `jacobian(f, x)` with
+`translate(f, derivative = "forward")` or `"reverse"`.
+
+**Hessian?** `hessian(f, x)` or `hvp(f, x, v)`; see
+[`vignette("Hessians")`](https://konrad1991.github.io/ast2ast/articles/Hessians.md).
+
+**Can I differentiate through an ODE solver?** Yes, `cvode` and `ida`
+w.r.t. `y0` and `params`.
+
+## Performance and parallel code
+
+**Why is the first call slow?**
+[`translate()`](https://konrad1991.github.io/ast2ast/reference/translate.md)
+compiles C++, which takes seconds. Later calls are fast.
+
+**How do I run code in parallel?** `pmap(f, ncores, x)` or
+`nuts(..., nuts_options(n_threads = ))`. No OpenMP.
+
+**`debug = FALSE`?** Drops the R line tracking in runtime errors for a
+little more speed.
+
+## Using ast2ast in packages
+
+**Can I use ast2ast inside my package without compiling at runtime?**
+Yes, `make_package(files, entry_points)` writes the C++ into your
+package; see
+[`vignette("InformationForPackageAuthors")`](https://konrad1991.github.io/ast2ast/articles/InformationForPackageAuthors.md).
+
+**Can I call the function from C++?** `translate(f, output = "XPtr")`
+returns an external pointer.
+
+<!-- source: docs/articles/WhatChanged.md -->
+# What changed since 0.3
+
+## Status
+
+- ast2ast is on CRAN: `install.packages("ast2ast")`.
+- After 0.3.2 (09/12/2023) it was archived on CRAN for a while. Version
+  1.0 (14/09/2026) brought it back. Installing from GitHub is only
+  needed for unreleased changes.
+- 1.0 is a rewrite. Code and answers written for 0.3.x do not work
+  anymore.
+
+| Version | CRAN release |
+|---------|--------------|
+| 0.3.2   | 09/12/2023   |
+| 1.0     | 14/09/2026   |
+| 1.0.2   | 05/10/2026   |
+| 1.1.1   | 26/10/2026   |
+| 1.1.2   | 30/10/2026   |
+
+## Old API to new API
+
+| 0.3.x | 1.x |
+|----|----|
+| `translate(f, types_of_args = "double")` | `argtypes(x \|> type(double))` inside `f` |
+| `types_of_args = "ptr_vec"` / `"ptr_mat"` | `type(borrow_vec(double))` / `borrow_mat` |
+| `return_type = "void"` | `returntype(void)` inside `f` |
+| `reference = TRUE` | `\|> ref()` |
+| every variable is `sexp` | static, inferred types |
+| no derivatives | `translate(derivative = "forward")`, `gradient`, … |
+| C++ type `etr::sexp` | `etr::Array<etr::Double, etr::Buffer<etr::Double>>` |
+
+Before (0.3.x):
+
+``` r
+f <- function(x) {
+  y <- x * 2
+  return(y)
+}
+fcpp <- translate(f, types_of_args = "double", return_type = "SEXP")
+```
+
+Now (1.x):
+
+``` r
+f <- function(x) {
+  argtypes(x |> type(vec(double)))
+  y <- x * 2
+  return(y)
+}
+fcpp <- translate(f)
+```
+
+## New since 1.0
+
+- Type inference, `const`, structs (`new_type`), functions as values.
+- Forward and reverse automatic differentiation.
+- `uniroot`, `nnls`, `lbfgsb`, `pso`.
+- Arrays, collections, `map`, `Reduce`, `Filter`, `apply`.
+- Runtime errors name the R line.
+- 1.1: plain R functions with `argtypes()`,
+  [`make_package()`](https://konrad1991.github.io/ast2ast/reference/make_package.md),
+  `pmap`, sparse/banded Jacobians, named vectors (layouts), `cvode` /
+  `ida`.
+- 1.2: `gradient`, `value_and_gradient`, `hessian`, `hvp`, `nuts`,
+  differentiable ODE solvers, random numbers without global state,
+  `dnorm`, `dunif`.
+
+Details: the `NEWS` file of the package.
+
+<!-- source: docs/articles/DifferencesToR.md -->
+# Differences to R
+
+## Overview
+
+ast2ast follows R wherever possible. A few things work differently
+because the generated C++ is statically typed:
+
+- variables from the enclosing environment are not captured
+- vectors are not recycled
+- `int` arguments need integer input (`200L`)
+- [`sum()`](https://rdrr.io/r/base/sum.html) of an integer vector gives
+  `NA` on overflow, not a double
+- `Inf`, `NaN` and `NA` are created via
+  [`c()`](https://rdrr.io/r/base/c.html)
+
+## No access to the enclosing environment
+
+A translated function only sees its arguments and its own variables.
+Everything else has to be passed as an argument.
+
+``` r
+k <- 2
+f <- function(x) {
+  argtypes(x |> type(vec(double)))
+  return(x * k)
+}
+translate(f)
+# return(x * k)
+# Found uninitialized variable: k
+```
+
+Fix: pass `k` as argument.
+
+``` r
+f <- function(x, k) {
+  argtypes(
+    x |> type(vec(double)),
+    k |> type(double)
+  )
+  return(x * k)
+}
+```
+
+## No recycling
+
+Both operands must have the same length, or one of them must be a
+scalar. R would recycle the shorter vector.
+
+``` r
+f <- function() {
+  return(c(1, 2, 3, 4) + c(10, 20))
+}
+fcpp <- translate(f)
+fcpp()
+# In 'return(c(1.0, 2.0, 3.0, 4.0) + c(10.0, 20.0))': encountered non-conformable arrays
+```
+
+Fix: build the vector with the full length, e.g. `rep(c(10, 20), 2L)`.
+
+## Integer arguments
+
+An argument of type `int` only accepts integers. A double is not
+converted.
+
+``` r
+f <- function(n) {
+  argtypes(n |> type(int))
+  return(n + 1L)
+}
+fcpp <- translate(f)
+fcpp(200)
+# Type mismatch for 'n': expected integer, got double
+fcpp(200L)
+# [1] 201
+```
+
+The same holds inside `f`: a bare `1` is a double. Use `1L` or `1L:3L`
+for integers.
+
+## Integer sum
+
+Integer overflow gives `NA` with a warning, as in R. Only
+[`sum()`](https://rdrr.io/r/base/sum.html) differs: R returns a double
+if the sum of an integer vector does not fit into an integer. In ast2ast
+the type is fixed at translation time, so the result is `NA` with a
+warning.
+
+``` r
+f <- function(x) {
+  argtypes(x |> type(vec(int)))
+  return(sum(x))
+}
+translate(f)(c(.Machine$integer.max, 1L))
+# [1] NA
+# Warning: integer overflow - use sum(as.numeric(.))
+```
+
+## Inf, NaN and NA
+
+A bare `Inf` or `NaN` as a scalar is rejected. Wrap the value in
+[`c()`](https://rdrr.io/r/base/c.html):
+
+``` r
+f <- function() {
+  y <- -Inf
+  return(y)
+}
+translate(f)
+# Found unallowed base type Inf, for the variable y
+
+f <- function() {
+  y <- c(-Inf)
+  z <- c(1, Inf, NaN, NA)
+  return(z)
+}
+translate(f)()
+# [1]   1 Inf NaN  NA
+```
+
+As in R, `c(NA)` alone is logical; together with a double it becomes a
+double `NA`.
+
+<!-- source: docs/reference/translate.md -->
+# Translate an R function into C++
+
+`translate()` compiles an R function into C++ code using the *ast2ast*
+expression template library. The result can be called directly from R
+(default) or returned as an external pointer. The C++ source code can
+also be retrieved without compilation.
+
+## Usage
+
+``` r
+translate(
+  f,
+  types_f = NULL,
+  output = "R",
+  derivative = NULL,
+  verbose = FALSE,
+  getsource = FALSE,
+  debug = TRUE
+)
+```
+
+## Arguments
+
+- f:
+
+  An R function to be translated into C++. Argument types are declared
+  with an `argtypes(...)` block as the first statement of its body, and
+  the return type optionally with `returntype(...)` right after it; see
+  the Details section.
+
+- types_f:
+
+  A helper function that declares custom struct types via `new_type()`,
+  for use as argument types, variable types, or slot types inside `f`.
+  Optional; defaults to `NULL`. See the Details section.
+
+- output:
+
+  Controls what is returned:
+
+  - `"R"` (default): an R function wrapping the compiled C++.
+
+  - `"XPtr"`: an external pointer to the compiled C++ function.
+
+- derivative:
+
+  When derivatives are required one can set here the mode of the
+  automatic differentiation:
+
+  - `NULL` (default): You don't require any derivatives.
+
+  - `"forward"` Determine the derivatives via forward automatic
+    differentiation.
+
+  - `"reverse"` Determine the derivatives via reverse automatic
+    differentiation.
+
+- verbose:
+
+  Logical. If `TRUE`, prints output from the compilation process.
+
+- getsource:
+
+  Logical. If `TRUE`, returns the generated C++ source code as a string
+  instead of compiling it.
+
+- debug:
+
+  Logical. Defaults to `TRUE`. When `TRUE`, a runtime error is reported
+  as `"In '<statement>': <message>"`, naming the specific line of
+  translated code that failed. Set to `FALSE` to get the plain,
+  unattributed message instead.
+
+## Value
+
+Depending on `output`:
+
+- *R*: an R function that directly calls the compiled C++ code.
+
+- *XPtr*: an external pointer (class `"XPtr"`) to the compiled C++
+  function.
+
+## Details
+
+### Supported functions
+
+The following R constructs are currently supported:
+
+1.  Assignment: `=`, `<-`, and `$` (struct field access/assignment)
+
+2.  Allocation: `vector`, `matrix`, `array`, `rep`, `logical`,
+    `integer`, `numeric`
+
+3.  Object info: `length`, `dim`, `nrow`, `ncol`
+
+4.  Arithmetic: `+`, `-`, `*`, `/`, `%%`, `%/%`, `%*%`, `^`
+
+5.  Indexing: `[]`, `[[]]`, and `at()` (an alias for `[[]]`)
+
+6.  Math: `sin`, `asin`, `sinh`, `cos`, `acos`, `cosh`, `tan`, `atan`,
+    `tanh`, `sqrt`, `abs`, `sign`, `log`, `exp`, `floor`, `ceiling`,
+    `trunc`, `round`
+
+7.  Reductions: `sum`, `prod`, `mean`, `max`, `min`, `which.max`,
+    `which.min`, `which`, `all`, `any`
+
+8.  Vector transforms: `rev`, `sort`, `cumsum`
+
+9.  Matrix margins: `colSums`, `rowSums`, `colMeans`, `rowMeans`
+
+10. Selection: `ifelse`
+
+11. Linear algebra: `t`, `chol`, `crossprod`, `tcrossprod`, `diag`,
+    `get_diag`, `solve`, `backsolve`, `forwardsolve`, `rbind`, `cbind`
+
+12. Root finding / least squares: `uniroot`, `nnls`
+
+13. Functionals (take an `fn()`): `map`, `Reduce`, `Filter`, `apply`
+
+14. Optimizers / derivatives of an `fn()`: `jacobian`,
+    `jacobian_sparse`, `jacobian_banded`, `lbfgsb`, `pso`
+
+15. Sampling: `nuts`, `nuts_options`, see below
+
+16. Random numbers: `mersenne_twister`, `normal`, `uniform`, `draw`,
+    `sample`, `sample_int`, `dnorm`, `dunif`, see below
+
+17. Casts: `as.numeric`, `as.integer`, `as.logical`
+
+18. Sequences: `seq_len`, `seq_along`
+
+19. Concatenation: `c`
+
+20. Control flow: `for`, `while`, `repeat`,
+    [`next`](https://rdrr.io/r/base/Control.html),
+    [`break`](https://rdrr.io/r/base/Control.html), `if`, `else if`,
+    `else`
+
+21. Comparison: `==`, `!=`, `>`, `<`, `>=`, `<=`
+
+22. Logical ops: `&&`, `||`, `&`, `|`, `!`
+
+23. Printing: `print`
+
+24. Errors: `stop`
+
+25. Return: `return`
+
+26. Catmull–Rom spline: `cmr`
+
+27. Sequence operator: `:`
+
+28. Helpers: `is.na`, `is.nan`, `is.finite`, `is.infinite`
+
+29. Explicit typing: `type()`
+
+30. Derivative functions in forward mode: `seed`, `unseed`, and
+    `get_dot`
+
+31. Derivative functions in reverse mode: `deriv`
+
+32. Inner functions: `fn()`, see below
+
+33. Custom types: `new_type()`, see below
+
+34. Layouts (names): `new_layout()`, `new_mat_layout()`,
+    `new_array_layout()`, `new_collection_layout()`, see below
+
+Types are static in C++ and cannot be changed within the function. Each
+type consists of a base data type and a data structure:
+
+- Base types: `logical`, `integer` (or `int`), `double`
+
+- Structures: `scalar`, `vector` (or `vec`), `matrix` (or `mat`)
+
+Types are usually inferred automatically. Users may annotate explicitly,
+for example:
+
+          a |> type(logical)      # scalar logical
+          b |> type(vec(int))     # integer vector
+          c |> type(mat(double))  # double matrix
+        
+
+Scalars in ast2ast differ from R: in R, scalars are length-1 vectors,
+but in C++ they are true scalars and cannot be subset.
+
+### Argument types
+
+Arguments default to `matrix(double)` if `f`'s body has no
+`argtypes(...)` block. To override, make `argtypes(...)` the first
+statement of the body, one `type()` annotation per argument:
+
+          f <- function(a, b, c) {
+            argtypes(
+              a |> type(borrow_vec(double)) |> ref(),
+              b |> type(borrow_mat(double)) |> ref() |> const(),
+              c |> type(double) |> ref()
+            )
+            # ... body ...
+          }
+        
+
+Supported extensions for arguments:
+
+- `borrow_vec`, `borrow_mat`, `borrow_array`: pass inputs by reference,
+  modifying them in place. Passed to an inner function expecting
+  `vec`/`mat`/`array` they are copied (with a warning); a mutable
+  `ref()` parameter requires the borrowed type.
+
+- `const()`: disallow modification of inputs.
+
+- `ref()`: pass by reference; changes persist after the call. Works for
+  inner functions, and for the arguments of `f` only with
+  `output = "XPtr"`.
+
+### Return type
+
+The return type is normally inferred from `f`'s body. To declare it
+explicitly, add `returntype(...)` directly after `argtypes(...)` (or as
+the first statement if there is no `argtypes(...)`):
+
+          f <- function(x) {
+            argtypes(x |> type(vec(double)))
+            returntype(double)
+            return(sum(x))
+          }
+        
+
+When given, every `return` in `f` is checked against the declared type
+instead of being inferred, for both `output = "R"` and
+`output = "XPtr"`. Use `returntype(void)` for a function with no return
+value.
+
+### Inner functions
+
+Functions can be defined inside `f` with `fn()`, which takes three
+positional parts: `argtypes(...)` (argument types, same form as the
+outer `argtypes(...)` block), `return(...)` (the return type), and a
+[`{ }`](https://rdrr.io/r/base/Paren.html) block (the function body; the
+braces are optional for a single statement). Inner functions may call
+each other, including recursively, and can be passed as values to
+functions expecting one, such as
+[`uniroot()`](https://rdrr.io/r/stats/uniroot.html). A non-`const()`
+parameter only binds to a bare variable at the call site, not to an
+arbitrary expression (e.g. `x + 1`); declare the parameter `const()` to
+accept expressions.
+
+          factorial <- fn(
+            argtypes(a |> type(int) |> const()),
+            return(int),
+            {
+              if (a == 1L) return(a) else return(a * factorial(a - 1L))
+            }
+          )
+        
+
+`uniroot(f, interval, tol, maxiter)` takes a function of a single
+`double` returning a `double` (or two arguments if a fifth, extra-data
+argument is supplied to `uniroot`), and returns a struct with fields
+`root`, `f_root`, `iter`, and `estim_prec`. `nnls(A, b)` solves the
+non-negative least squares problem and returns the solution vector.
+
+### Functionals
+
+These take an `fn()` as their first argument:
+
+- `map(f, x, ...)`: apply `f` element-wise over the given vectors
+  (scalars broadcast). The result shape follows `f`'s return type:
+  scalar gives a vector, vector a matrix, matrix/array an array,
+  `new_type` a `collection`.
+
+- `pmap(f, ncores, x, ...)`: like `map`, but the elements are processed
+  in parallel. `ncores` is a scalar int or double, clamped to the number
+  of available cores. `f` may not call functions that use the R API
+  internally (currently `lbfgsb`). Not available with
+  `derivative = "forward"`/`"reverse"`.
+
+- `Reduce(f, x)`: left fold seeded with `x[[1]]`; `f` is
+  `fn(acc, elem) -> acc`.
+
+- `Filter(f, x)`: keep the elements of vector `x` for which `f(elem)` is
+  `TRUE`.
+
+- `apply(f, MARGIN, x)`: function first (unlike base R). `x` is a
+  matrix, `MARGIN` is 1 (rows) or 2 (columns), `f` maps a vector to a
+  scalar or vector.
+
+### Optimizers and Jacobians
+
+- `jacobian(f, x[, data][, colouring])`: the `m`-by-`n` Jacobian at `x`
+  of `f`, which maps a double vector to a double vector. Requires
+  `derivative = "forward"` or `"reverse"`. The optional `colouring`
+  (forward mode only) computes columns that share no row in one sweep:
+
+  - `colouring = "static", n = <integer literal>`: the sparsity pattern
+    of `f` is derived at translation time for `length(x) == n`.
+
+  - `colouring = "runtime"`: the pattern is recorded at every call from
+    one reverse-mode run of `f`; `f` has to be a named function.
+
+- `jacobian_sparse(f, x[, data], colouring = ...)`: like `jacobian`, but
+  only the entries of the sparsity pattern are computed and stored (CSC,
+  0-based, as SUNDIALS' `SUNMatrix_Sparse`). Fields: `$m`, `$n`,
+  `$indexptrs`, `$indexvals`, `$data`.
+
+- `jacobian_banded(f, x[, data], colouring = ...)`: square Jacobian
+  stored as LAPACK band matrix (as SUNDIALS' `SUNMatrix_Band`):
+  `A(i, j)` at `data[j * ldim + mu + i - j]` (0-based),
+  `ldim = mu + ml + 1`. Fields: `$n`, `$mu`, `$ml`, `$ldim`, `$data`.
+
+`jacobian_sparse` and `jacobian_banded` need the sparsity pattern, so
+`colouring` is required and only forward mode is supported. Both are
+returned to R as a `Matrix::dgCMatrix` (package Matrix has to be
+installed).
+
+- `lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm[, data])`:
+  bound-constrained L-BFGS-B via R's own C routine. `f` maps a double
+  vector to a scalar double. Under `derivative = "forward"`/`"reverse"`
+  the gradient is exact (via `jacobian`); otherwise it is a
+  central-difference approximation. Returns a struct with `$par`,
+  `$value`, `$convergence`, `$counts`.
+
+- `pso(f, lower, upper, ngen, npop, error_threshold, global, seed[, data])`:
+  derivative-free particle-swarm optimisation. `f` maps a double vector
+  to a scalar double; `seed` seeds pso's own Mersenne-Twister RNG;
+  returns the best parameter vector found.
+
+For `lbfgsb` and `pso` the optional trailing `data` argument (any
+non-function, non-character value) is passed to `f` unchanged as a
+second argument.
+
+### Sampling
+
+- `nuts(f, theta0, n_warmup, n_samples, n_chains, seed, options = nuts_options()[, data])`:
+  No-U-Turn sampler. `f` maps a double vector (and optionally `data`) to
+  the log posterior density; the gradient comes from reverse AD. Warmup
+  tunes the step size and a diagonal mass matrix (as Stan). A solver
+  failure inside `f` (`cvode`, `ida`) counts as divergent transition.
+  Returns a struct with `$draws`
+  (`n_samples x n_chains x length(theta0)`), `$lp`, `$accept_stat`,
+  `$treedepth`, `$n_leapfrog`, `$divergent`, `$step_size`,
+  `$inv_metric`.
+
+- `nuts_options(max_treedepth = 10L, target_accept = 0.8, step_size = 1, adapt_mass = TRUE, n_threads = 1L)`:
+  every argument is optional; the draws do not depend on `n_threads`.
+
+See
+[`vignette("Sampling", package = "ast2ast")`](https://konrad1991.github.io/ast2ast/articles/Sampling.md).
+
+### Random numbers
+
+There is no global seed. Engines and distributions are objects; the
+numbers equal those of R after `set.seed(seed)` with the default
+[`RNGkind()`](https://rdrr.io/r/base/Random.html).
+
+- `mersenne_twister(seed)`: random number engine.
+
+- `normal(engine, mean = 0, sd = 1)`,
+  `uniform(engine, min = 0, max = 1)`: distributions. Each stores a copy
+  of `engine`; the parameters and `engine$seed` are read-only fields.
+
+- `draw(dist, n)`: `n` numbers as `rnorm(n, mean, sd)` /
+  `runif(n, min, max)`; advances the engine of `dist`.
+
+- `sample(engine, x, size, replace, prob)`,
+  `sample_int(engine, n, size, replace, prob)`: as R's `sample` /
+  `sample.int`; advance `engine`.
+
+- `dnorm(x, mean, sd, log)`, `dunif(x, min, max, log)`: densities,
+  differentiable in forward and reverse mode.
+
+          f <- function() {
+            d <- normal(mersenne_twister(1L))
+            draw(d, 10L)   # set.seed(1); rnorm(10)
+          }
+        
+
+Notes:
+
+- Distributions created from the same engine produce the same stream;
+  mixing distributions is not identical to R, where all share one
+  stream.
+
+- Pass engines and distributions to inner functions with `ref()`; a copy
+  repeats the draws in the caller (warning at translation time).
+
+- C++ does not fix the evaluation order of function arguments, so
+  `c(draw(d, 2L), draw(d, 2L))` may differ from R; assign each draw to a
+  variable first.
+
+- Engines and distributions cannot be passed from or returned to R.
+
+See
+[`vignette("RandomNumbers", package = "ast2ast")`](https://konrad1991.github.io/ast2ast/articles/RandomNumbers.md).
+
+### Custom types
+
+User-defined struct types are declared in a `types_f` helper function
+(passed to `translate()` via `types_f =`) and created with `new_type()`
+and `slots()`:
+
+          types_f <- function() {
+            new_type(Point, slots(x |> type(double), y |> type(double)))
+          }
+        
+
+On the R side, a value of a custom type is a named list with a matching
+`class` attribute, e.g.
+`structure(list(x = 1, y = 2), class = "Point")`. Fields are read and
+written with `$`, including chained access such as
+`s$circles[[1L]]$center$x`. A slot may itself be a custom type (nested
+structs) or `collection(TypeName)`, a vector of a custom type; allocate
+one locally with `vector(mode = "TypeName", n)`.
+
+### Named vectors and layouts
+
+Layouts attach names to vectors, matrices, arrays and collections. They
+are declared in `types_f`; each names argument is an R expression,
+`NULL` (no names) or an existing `new_layout()`:
+
+          types_f <- function() {
+            new_layout(State, double, names = c("prey", "pred"))
+            new_mat_layout(Result, double, rownames = c("t0", "t1"), colnames = State)
+            new_array_layout(Cube, double, dimnames = list(c("a", "b"), NULL, c("t1", "t2")))
+            new_type(Point, slots(x |> type(double), y |> type(double)))
+            new_collection_layout(Pts, Point, names = c("p1", "p2"))
+          }
+        
+
+Used as types `named_vec(State)` / `named_borrow_vec(State)`,
+`named_mat` / `named_borrow_mat`, `named_array` / `named_borrow_array`
+and `named_collection`. Name indices such as `y[["pred"]]` or
+`m[["t1", "pred"]]` (also mixed with numbers) are resolved to integer
+indices at translation time; a typo is an error with a suggestion. Names
+of R arguments are checked and returned objects carry their names.
+`vector("State")` or a declaration (`res |> type(named_vec(State))`)
+allocates one entry per name, `vector("State", n)` allocates `n`
+entries.
+
+### Derivatives
+
+`ast2ast` supports automatic differentiation (AD) in two modes: forward
+and reverse. The mode is selected via the `derivative` argument of
+`translate()`.
+
+- `derivative = "forward"` enables forward-mode AD.
+
+- `derivative = "reverse"` enables reverse-mode AD.
+
+The AD system is intentionally low-level and explicit: derivative
+computations are assembled from a small set of primitive building blocks
+(`seed`, `unseed`, `get_dot`, `deriv`), which keeps the interface
+transparent and close to the generated C++ code. A built-in
+`jacobian(f, x)` is also provided for the common case (see *Optimizers
+and Jacobians* above); it is itself implemented on top of those
+primitives.
+
+#### Forward mode
+
+In forward mode, derivatives are propagated alongside values. The
+following functions are available:
+
+- `seed(x, i)`: marks the `i`-th component of `x` as the active
+  direction (sets its derivative to 1).
+
+- `unseed(x, i)`: resets the derivative state of the `i`-th component.
+
+- `get_dot(y)`: extracts the derivative (dot) values of `y`.
+
+A typical pattern is to loop over input dimensions, seed one component
+at a time, evaluate the function, extract derivatives using `get_dot()`,
+and assemble the Jacobian manually.
+
+#### Reverse mode
+
+In reverse mode, derivatives are accumulated by backpropagation from
+outputs to inputs. The function
+
+- `deriv(y, x)`
+
+computes the Jacobian of `y` with respect to `x`. This call must appear
+explicitly in the translated function. Reverse mode is particularly
+efficient when the number of outputs is small relative to the number of
+inputs.
+
+#### Design philosophy
+
+Derivative computation in `ast2ast` is explicit by design. The full
+control flow (including loops, seeding, unseeding, and accumulation) is
+visible in the user code and translated directly into C++. This makes
+the generated code easy to inspect, reason about, and modify, and avoids
+hidden performance costs. **Important:** The `derivative` argument only
+enables the AD infrastructure. It does not automatically differentiate
+your function. You must explicitly call `seed()`, `unseed()`,
+`get_dot()`, or [`deriv()`](https://rdrr.io/r/stats/deriv.html) inside
+your function, depending on the chosen mode.
+
+**Note:** The generated C++ mimics R semantics closely but not exactly.
+Always validate compiled functions against the original R implementation
+before using in production. See the vignette *Detailed Documentation*
+for a full comparison, and *InformationForPackageAuthors* for internals.
+
+## Examples
+
+``` r
+if (FALSE) { # \dontrun{
+# Hello World
+# ----------------------------------------------------------------
+f <- function() {
+  print("Hello World!")
+}
+f_cpp <- ast2ast::translate(f)
+f_cpp()
+
+# Derivatives
+# ----------------------------------------------------------------
+f <- function(y, x) {
+  y[[1L]] <- x[[1L]] * x[[2L]]
+  y[[2L]] <- x[[1L]] + x[[2L]]*x[[2L]]
+  jac <- deriv(y, x)
+  return(jac)
+}
+fcpp_reverse <- ast2ast::translate(f, derivative = "reverse")
+y <- c(0, 0)
+x <- c(2, 3)
+fcpp_reverse(y, x)
+
+f <- function(y, x) {
+  jac <- matrix(0.0, length(y), length(x))
+  for (i in 1L:length(x)) {
+    seed(x, i)
+    y[[1L]] <- x[[1L]] * x[[2L]]
+    y[[2L]] <- x[[1L]] + x[[2L]]*x[[2L]]
+    d <- get_dot(y)
+    jac[TRUE, i] <- d
+    unseed(x, i)
+  }
+  return(jac)
+}
+fcpp_forward <- ast2ast::translate(f, derivative = "forward")
+fcpp_forward(y, x)
+
+# Bubble sort (using [[ for scalars)
+# ----------------------------------------------------------------
+bubble <- function(a) {
+  size <- length(a)
+  for (i in 1:size) {
+    for (j in 1:(size - 1)) {
+      if (a[[j]] > a[[j + 1]]) {
+        temp <- a[[j]]
+        a[[j]] <- a[[j + 1]]
+        a[[j + 1]] <- temp
+      }
+    }
+  }
+  return(a)
+}
+bubble_cpp <- ast2ast::translate(bubble)
+bubble_cpp(runif(10))
+
+# Fibonacci sequence
+# ----------------------------------------------------------------
+fib <- function(n = 10) {
+  f <- integer(n)
+  f[[1L]] <- 1L
+  f[[2L]] <- 1L
+  for (i in 3L:n) {
+    f[i] <- f[i-1L] + f[i-2L]
+  }
+  return(f)
+}
+fib_cpp <- ast2ast::translate(fib)
+fib_cpp(10)
+
+# Custom types
+# ----------------------------------------------------------------
+types_f <- function() {
+  new_type(Point, slots(x |> type(double), y |> type(double)))
+}
+f <- function(p) {
+  argtypes(p |> type(Point))
+  p$x <- p$x + 1
+  return(p)
+}
+fcpp <- ast2ast::translate(f, types_f = types_f)
+p <- structure(list(x = 1, y = 2), class = "Point")
+fcpp(p)
+
+# Inner functions and uniroot
+# ----------------------------------------------------------------
+f <- function(interval) {
+  argtypes(interval |> type(vec(double)))
+  g <- fn(
+    argtypes(x |> type(double)),
+    return(double),
+    {
+      return(x^2 - 4)
+    }
+  )
+  res <- uniroot(g, interval, 1e-10, 1000)
+  return(res$root)
+}
+fcpp <- ast2ast::translate(f)
+fcpp(c(0, 10))
+
+# External pointer interface
+# ----------------------------------------------------------------
+f <- function() {
+  print("Hello World from C++")
+}
+ptr <- ast2ast::translate(f, output = "XPtr")
+
+# Call from C++ side
+Rcpp::sourceCpp(code = "
+  #include <Rcpp.h>
+  typedef void (*fp)();
+  // [[Rcpp::export]]
+  void call_fct(Rcpp::XPtr<fp> inp) {
+    fp f = *inp;
+    f();
+  }")
+call_fct(ptr)
+
+} # }
+```
+
+<!-- source: docs/reference/make_package.md -->
+# Translate R files into the C++ code of an existing package
+
+Works like
+[`Rcpp::compileAttributes`](https://rdrr.io/pkg/Rcpp/man/compileAttributes.html):
+it extends an existing package. Each entry point is translated into its
+own C++ file, together with the helpers it uses; only the entry points
+can be called from R.
+
+## Usage
+
+``` r
+make_package(files, entry_points, package_dir = ".", overwrite = FALSE,
+             derivative = list(), debug = TRUE)
+```
+
+## Arguments
+
+- files:
+
+  Character vector of R files, relative to `package_dir`. The files must
+  not be located in `R/`, since R sources everything in `R/` when the
+  package is installed. `inst/tools/` is a good place for them.
+
+- entry_points:
+
+  Names of the functions that are exported to R. All other functions in
+  `files` are internal helpers. A helper that no entry point uses
+  (directly or via other helpers) raises a warning.
+
+- package_dir:
+
+  Directory of the package (the one containing the `DESCRIPTION` file).
+  Defaults to the current directory.
+
+- overwrite:
+
+  Logical. Files that were not generated by `make_package` are only
+  overwritten after confirmation. In a non-interactive session an error
+  is raised unless `overwrite = TRUE`.
+
+- derivative:
+
+  Named list: the mode of the automatic differentiation per entry point,
+  `"forward"` or `"reverse"` (see
+  [`translate`](https://konrad1991.github.io/ast2ast/reference/translate.md)).
+  Entry points not listed need no derivatives. E.g.
+  `list(g = "reverse")`.
+
+- debug:
+
+  Logical, as in
+  [`translate`](https://konrad1991.github.io/ast2ast/reference/translate.md):
+  `TRUE` reports the failing statement on runtime errors. `FALSE` is
+  faster.
+
+## Value
+
+The package name, invisibly.
+
+## Details
+
+The files may only contain two kinds of top-level code:
+
+- type definitions: `new_type(...)`, see
+  [`translate`](https://konrad1991.github.io/ast2ast/reference/translate.md).
+
+- function definitions: `name <- function(...) { ... }`. Every function
+  starts with `argtypes(...)` and `returntype(...)`.
+
+Everything else (e.g. `x <- 1` or
+[`library(...)`](https://rdrr.io/r/base/library.html)) is an error.
+
+The following files are written:
+
+- `src/ast2ast_<entry point>.cpp`: the translated code, one file per
+  entry point. Thus, each entry point can use its own `derivative`.
+  Generated files of entry points that no longer exist are removed.
+
+- `src/Makevars` and `src/Makevars.win`.
+
+- `inst/include/ast2ast/`: the headers of ast2ast (GPL (\>= 2)).
+
+- `R/RcppExports.R` and `src/RcppExports.cpp` via
+  [`Rcpp::compileAttributes`](https://rdrr.io/pkg/Rcpp/man/compileAttributes.html).
+
+Generated files start with the line
+`Generated by ast2ast::make_package -- do not edit` and are overwritten
+without asking. After changing the R files, call `make_package` again.
+
+The package has to be set up beforehand. `make_package` only checks this
+and reports what is missing:
+
+- `DESCRIPTION`: `Imports: Rcpp` and
+  `LinkingTo: Rcpp, RcppThread, sundials`.
+
+- `NAMESPACE`: `useDynLib(<package>, .registration = TRUE)` and
+  `importFrom(Rcpp, evalCpp)`.
+
+Entry points are not exported automatically; add `export(...)` to the
+`NAMESPACE` if users should call them.
+
+Runtime errors name the package, the file, the line and the function,
+e.g. `In 'mypkg: helpers.R:5 (helper): return(v[[i]])': ...`.
+
+## See also
+
+[`translate`](https://konrad1991.github.io/ast2ast/reference/translate.md)
+
+## Examples
+
+``` r
+# \donttest{
+dir <- file.path(tempdir(), "mypkg")
+dir.create(file.path(dir, "inst", "tools"), recursive = TRUE)
+writeLines(c("Package: mypkg", "Version: 0.0.1", "Title: Example",
+             "Imports: Rcpp", "LinkingTo: Rcpp, RcppThread, sundials"),
+           file.path(dir, "DESCRIPTION"))
+writeLines(c("useDynLib(mypkg, .registration = TRUE)",
+             "importFrom(Rcpp, evalCpp)", "export(f)"),
+           file.path(dir, "NAMESPACE"))
+writeLines(c(
+  "f <- function(a) {",
+  "  argtypes(a |> type(double))",
+  "  returntype(double)",
+  "  b <- 2.0",
+  "  helper(b) * a",
+  "}",
+  "helper <- function(b) {",
+  "  argtypes(b |> type(double))",
+  "  returntype(double)",
+  "  b + 1",
+  "}"
+), file.path(dir, "inst", "tools", "f.R"))
+ast2ast::make_package("inst/tools/f.R", "f", dir)
+list.files(file.path(dir, "src"))
+#> [1] "Makevars"        "Makevars.win"    "RcppExports.cpp" "ast2ast_f.cpp"  
+# }
+```
+
+<!-- source: docs/articles/DetailedDocumentation.md -->
+# Detailed Documentation
+
+## Overview
+
+The *ast2ast* package translates R functions into C++ functions,
+returning either an external pointer (XPtr) or an R function. This
+package is particularly useful for tasks requiring frequent function
+evaluations, such as solving ODE systems or optimization problems. Using
+the external pointer generated by C++ can significantly enhance
+performance, as shown in the benchmark below.
+
+![Benchmark](benchmark.png)
+
+Benchmark
+
+Supported objects:
+
+- scalar values
+- vectors
+- matrices
+- arrays
+- custom types (structs) and collections thereof, see `new_type` below
+
+Supported functions:
+
+- assignment: `=`, `<-`, and `$` (struct field access/assignment)
+- allocation: `vector`, `logical`, `integer`, `numeric`, `:`, `c`,
+  `rep`, `matrix`, and `array`
+- some helpers: `length`, `dim`, `nrow`, `ncol`, `is.na`, `is.nan`,
+  `is.finite`, `is.infinite`, `print`, and `stop`
+- Math functions: `+`, `-`, `*`, `/`, `%%`, `%/%`, `%*%`, `sin`, `asin`,
+  `sinh`, `cos`, `acos`, `cosh`, `tan`, `atan`, `tanh`, `log`, `sqrt`,
+  `abs`, `sign`, `^`, `exp`, `floor`, `ceiling`, `trunc`, and `round`
+- reductions: `sum`, `prod`, `mean`, `max`, `min`, `which.max`,
+  `which.min`, `which`, `all`, `any`
+- vector transforms: `rev`, `sort`, `cumsum`
+- matrix margins: `colSums`, `rowSums`, `colMeans`, `rowMeans`
+- selection: `ifelse`
+- linear algebra: `t`, `chol`, `crossprod`, `tcrossprod`, `diag`,
+  `get_diag`, `solve`, `backsolve`, `forwardsolve`, `rbind`, `cbind`
+- root finding / least squares: `uniroot`, `nnls`
+- functionals (take an `fn`): `map`, `Reduce`, `Filter`, `apply`
+- optimizers / Jacobians of an `fn`: `jacobian`, `lbfgsb`, `pso`
+- casts: `as.numeric`, `as.integer`, `as.logical`
+- sequences: `seq_len`, `seq_along`
+- Subsetting: `[]`, `[[]]`, and `at()` (alias for `[[]]`)
+- control flow: `for`, `while`, `repeat`, `if`, `else if`, and `else`
+- comparison: `==`, `!=`, `>`, `<`, `>=`, and `<=`
+- logical: `&&`, `||`, `&`, `|`, `!`
+- derivative: `seed`, `unseed`, `get_dot`, `deriv`
+- inner functions: `fn`, see below
+
+### Type system in ast2ast
+
+### Overview
+
+R is dynamically typed, while C++ is statically typed. When translating
+an R function, **ast2ast** must decide static C++ types for:
+
+1.  the **arguments** of `f`, and
+2.  the **variables created inside** `f`.
+
+In **ast2ast**, every type is a combination of:
+
+- a **base type**: `logical`, `integer` (or `int`), `double`
+- a **structure**: `scalar`, `vector` / `vec`, `matrix` / `mat`
+
+Typical types are therefore:
+
+- `double` (scalar double)
+- `vec(double)` / `vector(double)` (double vector)
+- `mat(double)` / `matrix(double)` (double matrix)
+
+A key difference to R: **ast2ast scalars are true scalars**, not
+length-1 vectors. Scalars cannot be subset using `[]` or `[[ ]]`.
+
+Another difference to R: **negative indices are not supported** (R’s
+`v[-1L]` drop-element form). Indices must be positive and 1-based.
+
+Another difference to R: **variables are declared and zero-initialised
+up front** (Fortran-style: all declarations first, then the body). A
+variable that is only assigned on one branch but read unconditionally
+therefore does *not* raise an “object not found” error the way R would –
+it reads its zero value. ast2ast does not currently perform
+use-before-assignment analysis, so make sure every path that reads a
+variable also assigns it.
+
+``` r
+f <- function(a) {
+  if (a > 0) x <- 1.0   # x is only assigned here...
+  return(x)             # ...but read here regardless: returns 0.0 when a <= 0
+}
+```
+
+------------------------------------------------------------------------
+
+## Setting types for function arguments
+
+### Default behavior
+
+If no `argtypes(...)` block is present, all arguments default to
+`matrix(double)`, as this is most convinient for numeric code.
+
+------------------------------------------------------------------------
+
+### Using `argtypes()`
+
+To control argument types, make `argtypes(...)` the **first statement**
+of `f`’s body. Each entry names one of `f`’s arguments and assigns its
+type with `type()`:
+
+``` r
+f <- function(a, b, c) {
+  argtypes(
+    a |> type(vec(double)),
+    b |> type(mat(double)),
+    c |> type(double)
+  )
+  # ... body ...
+}
+f_cpp <- ast2ast::translate(f)
+```
+
+------------------------------------------------------------------------
+
+### Borrowing, constness, and references
+
+For arguments, you can additionally control how values are passed:
+
+- `borrow_vec(...)`, `borrow_mat(...)`: borrow memory (no copy)
+- `const()`: disallow modification
+- `ref()`: pass by reference; changes persist after the call. Works for
+  inner functions, and for the outer function only with
+  `output = "XPtr"` (with `output = "R"` arguments arrive as R objects
+  and are always converted)
+
+Example:
+
+``` r
+f <- function(a, b, c) {
+  argtypes(
+    a |> type(borrow_vec(double)) |> ref(),            # mutable, passed by reference
+    b |> type(borrow_mat(double)) |> ref() |> const(), # read-only matrix reference
+    c |> type(double) |> ref()                         # scalar reference (XPtr only)
+  )
+  # ... body ...
+}
+```
+
+Notes:
+
+- Borrowed arguments are useful for avoiding allocations and modifying
+  inputs in place.
+- `const()` is enforced by the static checker at translation time (“You
+  cannot assign to a constant variable”), before any C++ compilation
+  happens.
+- `ref()` on an inner function argument avoids copying the object; see
+  the vignette “MemoryModel”.
+
+------------------------------------------------------------------------
+
+### Setting types for variables inside the function
+
+Types inside `f` are often inferred automatically from:
+
+- the first assignment, and/or
+- the constructor used
+  ([`numeric()`](https://rdrr.io/r/base/numeric.html),
+  [`matrix()`](https://rdrr.io/r/base/matrix.html),
+  [`integer()`](https://rdrr.io/r/base/integer.html), etc.)
+
+You can override inference using explicit annotations.
+
+------------------------------------------------------------------------
+
+### Static types vs. R’s dynamic typing
+
+In R, reassigning a variable to a different type mid-function is
+completely normal:
+
+``` r
+a <- 1L
+a <- 2.5
+```
+
+The generated C++ can’t do that. A variable has exactly **one** type for
+its entire lifetime, declared once, before any of the function’s logic
+runs. So when a variable’s type isn’t pinned down with an explicit
+`type()` annotation, ast2ast has to *decide* that one type – and it does
+so by looking at **every** assignment to that variable across the whole
+function, not just the first one, and picking the type wide enough to
+hold all of them. That decision is then applied retroactively to *all*
+of the variable’s assignments – including ones that come before the line
+that actually forced the wider type:
+
+``` r
+f <- function() {
+  a <- 1L      # looks like an integer assignment...
+  a <- 2.5     # ...but a is reassigned a double two lines later
+  return(a)
+}
+```
+
+Because `a` is also assigned a `double` further down, ast2ast decides
+`a` is `double` for the *whole* function. The generated C++ declares `a`
+as `double` up front, and even the first assignment (`a <- 1L`) compiles
+to storing `1.0` – not `1L`. A warning is raised whenever this happens
+(`Promoted the type of variable a from ... to ...`), so it’s visible
+rather than silent.
+
+This “pick the wider of two types” logic is the same one used to combine
+two operands within a single expression (e.g. `integer + double`), along
+two independent precedence orders:
+
+- base type: `logical` \< `integer` (`int`) \< `double`
+- structure: `scalar` \< `vector` (`vec`) \< `matrix` (`mat`) \< `array`
+
+The result takes the higher-precedence base type and the
+higher-precedence structure of the two operands (or, for a variable, of
+everything ever assigned to it), e.g.:
+
+- `logical + integer` -\> `integer`
+- `integer + double` -\> `double`
+- `double` (scalar) `+ vec(double)` -\> `vec(double)`
+
+It only ever widens – never narrows, and never reconciles genuinely
+incompatible kinds (e.g. a custom type and a plain vector; those are
+hard errors, not promotions).
+
+A few operators promote unconditionally, regardless of what they’re
+given:
+
+- `/` and `^` always produce `double` (R never returns an integer from
+  division or exponentiation)
+- transcendental functions (`sin`, `sqrt`, `log`, `exp`, …) always
+  return `double`
+- [`sum()`](https://rdrr.io/r/base/sum.html) keeps `double` as `double`,
+  but promotes `logical`/`integer` to `integer` (matches R’s own
+  [`sum()`](https://rdrr.io/r/base/sum.html) behavior)
+
+**This promotion mechanism only applies to inferred variables.** A
+variable whose type was fixed explicitly – via a `type()` annotation, or
+as a function argument – is truly immutable: it does not widen, and
+assigning it something outside that fixed type is a translation-time
+error, not a promotion. If you need a genuinely different type or
+structure somewhere in the function, create a new variable with a new
+name rather than relying on an existing one to change shape.
+
+## Derivatives
+
+The ast2ast package provides built-in support for automatic
+differentiation (AD) in both forward mode and reverse mode. Derivative
+support is enabled when translating a function via the derivative
+argument:
+
+``` r
+fcpp <- ast2ast::translate(f, derivative = "forward")
+fcpp <- ast2ast::translate(f, derivative = "reverse")
+```
+
+Unlike many high-level AD frameworks, ast2ast intentionally exposes a
+low-level and explicit interface. Derivative computations are assembled
+from a small set of primitive operations (`seed`, `unseed`, `get_dot`,
+`deriv`), which keeps the behavior transparent, predictable, and close
+to the generated C++ code. A built-in `jacobian(f, x)` wrapper is also
+available for the common case (see *Optimizers* below); it is
+implemented on top of the same primitives.
+
+### Forward mode
+
+In forward mode, derivatives are propagated alongside values.
+Internally, each scalar carries both its value and its directional
+derivative (also called its dot value). The following functions are
+available:
+
+- seed(x, i): Activates the i-th component of x as the differentiation
+  direction (sets its derivative to 1).
+- unseed(x, i): Resets the derivative state of the i-th component.
+- get_dot(y): Extracts the directional derivatives of y.
+
+A typical pattern is to compute Jacobians column-by-column by looping
+over the input variables:
+
+``` r
+f <- function(y, x) {
+  jac <- matrix(0.0, length(y), length(x))
+  for (i in 1L:length(x)) {
+    seed(x, i)
+
+    y[[1L]] <- x[[1L]] * x[[2L]]
+    y[[2L]] <- x[[1L]] + x[[2L]] * x[[2L]]
+
+    d <- get_dot(y)
+    jac[TRUE, i] <- d
+
+    unseed(x, i)
+  }
+  return(jac)
+}
+
+fcpp_forward <- ast2ast::translate(f, derivative = "forward")
+```
+
+Forward mode is most efficient when the number of inputs is small
+relative to the number of outputs.
+
+### Reverse mode
+
+In reverse mode, derivatives are accumulated by propagating
+sensitivities backward from the outputs to the inputs. This is
+particularly efficient when the number of outputs is small relative to
+the number of inputs.
+
+Reverse mode provides the function:
+
+- deriv(y, x): Computes the Jacobian of y with respect to x.
+
+Example:
+
+``` r
+f <- function(y, x) {
+  y[[1L]] <- x[[1L]] * x[[2L]]
+  y[[2L]] <- x[[1L]] + x[[2L]] * x[[2L]]
+  jac <- deriv(y, x)
+  return(jac)
+}
+
+fcpp_reverse <- ast2ast::translate(f, derivative = "reverse")
+```
+
+The call to deriv() must appear explicitly in your function body. No
+automatic differentiation is performed unless requested.
+
+### Design philosophy
+
+Derivative computation in ast2ast is explicit by design. The full
+control flow—loops, seeding, unseeding, derivative extraction, and
+accumulation—is written directly in R and translated into C++.
+
+This approach: \* avoids hidden performance costs, \* makes derivative
+logic easy to inspect and debug, \* gives full control over memory and
+evaluation order, \* maps naturally to high-performance C++ code.
+
+Rather than hiding differentiation behind abstractions, ast2ast treats
+derivatives as first-class values that can be manipulated like any other
+object.
+
+## Inner functions
+
+Functions can be defined inside `f` using `fn()`. This is required
+whenever a function needs to be passed as a value, e.g. to
+[`uniroot()`](https://rdrr.io/r/stats/uniroot.html). An inner function
+is declared with three positional parts: `argtypes(...)` (types of its
+arguments, same form as the outer `argtypes(...)` block), `return(...)`
+(its return type), and a [`{ }`](https://rdrr.io/r/base/Paren.html)
+block (the R code). A single-statement body does not need the
+[`{ }`](https://rdrr.io/r/base/Paren.html), but wrapping it is fine too.
+
+``` r
+f <- function(a) {
+  argtypes(a |> type(int))
+  factorial <- fn(
+    argtypes(a |> type(int) |> const()),
+    return(int),
+    {
+      if (a == 1L) return(a) else return(a * factorial(a - 1L))
+    }
+  )
+  return(factorial(a))
+}
+fcpp <- ast2ast::translate(f)
+```
+
+An inner function’s non-`const` parameters only bind to bare variables
+passed at the call site, not to arbitrary expressions (e.g. `x + 1`,
+`x[[1L]]`) – a non-`const` parameter is a mutable reference to the
+caller’s argument, and an expression has no addressable storage to
+reference. Declare the parameter `const()` if you need to pass an
+expression:
+
+``` r
+sq <- fn(
+  argtypes(x |> type(double) |> const()),  # const -- accepts expressions
+  return(double),
+  return(x * x)
+)
+# sq(a + b) is fine; without const() on x, only sq(a) (a bare variable) would be.
+```
+
+Inner functions can call each other (including mutual recursion) and can
+be passed to functions expecting a function argument, e.g. `uniroot`:
+
+``` r
+f <- function(interval) {
+  argtypes(interval |> type(vec(double)))
+  g <- fn(
+    argtypes(x |> type(double)),
+    return(double),
+    {
+      return(x^2 - 4)
+    }
+  )
+  res <- uniroot(g, interval, 1e-10, 1000)
+  return(res$root)
+}
+fcpp <- ast2ast::translate(f)
+```
+
+`uniroot(f, interval, tol, maxiter)` returns a struct with fields
+`root`, `f_root`, `iter`, and `estim_prec` (accessed via `$`, see custom
+types below). `f` must take a single `double` and return a `double`; an
+optional fifth argument is passed through to `f` as extra data (`f` then
+takes two arguments).
+
+`nnls(A, b)` solves the non-negative least squares problem and returns
+the solution vector directly.
+
+## Functionals
+
+These take an inner function (`fn`) as their first argument.
+
+- `map(f, x, ...)` – apply `f` element-wise over the given vectors;
+  scalars broadcast. The result shape follows `f`’s return type: scalar
+  produces a vector, vector a matrix, matrix/array an array (with `n` as
+  the last axis), and a `new_type` a `collection`.
+- `pmap(f, ncores, x, ...)` – like `map`, but the elements are processed
+  in parallel on `ncores` threads (a scalar int or double, clamped to
+  the number of available cores). The result is identical to `map`.
+  Warnings raised inside `f` are reported in element order. `f` may not
+  call functions that use the R API internally (currently `lbfgsb`), and
+  `pmap` is not available with `derivative = "forward"` / `"reverse"`.
+  Parallelism pays off when each call of `f` does a substantial amount
+  of work.
+- `Reduce(f, x)` – left fold seeded with `x[[1]]`; `f` is
+  `fn(acc, elem) -> acc` and must return the same type as its
+  accumulator argument.
+- `Filter(f, x)` – keep the elements of vector `x` for which `f(elem)`
+  is `TRUE` (`f` returns a logical scalar).
+- `apply(f, MARGIN, x)` – function first, unlike base R’s
+  `apply(X, MARGIN, FUN)`. `x` is a matrix, `MARGIN` is `1` (rows) or
+  `2` (columns), and `f` maps a vector to a scalar or a vector.
+
+``` r
+f <- function(x) {
+  argtypes(
+    x |> type(vec(double))
+  )
+  sq <- fn(
+    argtypes(
+      a |> type(double) |> const()
+    ),
+    return(double),
+    return(a * a)
+  )
+  return(map(sq, x))
+}
+fcpp <- ast2ast::translate(f)
+fcpp(1:5)
+```
+
+The same with `pmap` on 4 threads. Inner functions cannot access
+variables of the outer function, so the calls of `f` are independent of
+each other and can safely run in parallel:
+
+``` r
+f <- function(x) {
+  argtypes(
+    x |> type(vec(double))
+  )
+  sq <- fn(
+    argtypes(
+      a |> type(double) |> const()
+    ),
+    return(double),
+    return(a * a)
+  )
+  return(pmap(sq, 4L, x))
+}
+fcpp <- ast2ast::translate(f)
+fcpp(1:5)
+```
+
+## Optimizers
+
+- `jacobian(f, x[, data])` – the `m`-by-`n` Jacobian of `f` (double
+  vector to double vector) evaluated at `x`. Requires
+  `derivative = "forward"` or `"reverse"`.
+- `lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm[, data])` –
+  bound-constrained L-BFGS-B via R’s own C routine. `f` maps a double
+  vector to a scalar double. Under `derivative = "forward"` /
+  `"reverse"` the gradient is exact (computed with `jacobian`);
+  otherwise it is a central-difference approximation. Returns a struct
+  with `$par`, `$value`, `$convergence`, `$counts`.
+- `pso(f, lower, upper, ngen, npop, error_threshold, global, seed[, data])`
+  – derivative-free particle-swarm optimisation. `f` maps a double
+  vector to a scalar double; returns the best parameter vector found.
+  `seed` (scalar integer) seeds pso’s own Mersenne-Twister RNG, so
+  results are reproducible and independent of R’s RNG state.
+
+For `lbfgsb` and `pso` the optional trailing `data` argument (any
+non-function, non-character value) is passed to `f` unchanged as a
+second argument, so `f` then takes two arguments.
+
+``` r
+rosen <- function(p) {
+  argtypes(
+    p |> type(vec(double))
+  )
+  loss <- fn(
+    argtypes(
+      x |> type(vec(double)) |> const()
+    ),
+    return(double),
+    {
+      a <- 1.0 - x[[1L]]
+      b <- x[[2L]] - x[[1L]] * x[[1L]]
+      return(a * a + 100.0 * b * b)
+    }
+  )
+  lo <- c(-5.0, -5.0)
+  up <- c(5.0, 5.0)
+  res <- lbfgsb(loss, p, lo, up, 100L, 1e7, 1e-8, 5L)
+  return(res$par)
+}
+fcpp <- ast2ast::translate(rosen, derivative = "reverse")
+fcpp(c(-1.2, 1.0))
+```
+
+## Custom types (`new_type`)
+
+Besides scalars, vectors, matrices and arrays, **ast2ast** supports
+user-defined struct types. They are declared in a `types_f` helper
+function passed to
+[`translate()`](https://konrad1991.github.io/ast2ast/reference/translate.md):
+
+``` r
+types_f <- function() {
+  new_type(Point, slots(x |> type(double), y |> type(double)))
+}
+
+f <- function(p) {
+  argtypes(p |> type(Point))
+  p$x <- p$x + 1
+  return(p)
+}
+
+fcpp <- ast2ast::translate(f, types_f = types_f)
+
+p <- structure(list(x = 1, y = 2), class = "Point")
+fcpp(p)
+```
+
+Notes:
+
+- On the R side, a value of a custom type is a named `list` with a
+  matching `class` attribute,
+  e.g. `structure(list(x = 1, y = 2), class = "Point")`.
+- Slots can themselves be custom types, allowing nested structs.
+- `collection(TypeName)` is a vector of a custom type, e.g.
+  `slots(points |> type(collection(Point)))` or, as a local variable,
+  `coll |> type(collection(Point))`. Allocate one with
+  `vector(mode = "Point", n)`.
+- Fields are read and written with `$`, including chained access such as
+  `s$circles[[1L]]$center$x`.
+
+## Interpolation
+
+To interpolate values, the ‘cmr’ function can be used. The function
+needs three arguments.
+
+- the first argument is the point of the independent variable (x) for
+  which the dependent variable should be calculated (y). This has to be
+  a scalar (a length-one vector triggers a warning and only uses its
+  first element).
+- the second argument is a vector defining the points of the independent
+  variable (x). This has to be a vector of at least length four.
+- the third argument is a vector defining the points of the dependent
+  variable (y). This has to be a vector of at least length four.
+
+``` r
+f <- function() {
+  dep <- c(0, 1, 0.5, 2.5, 3.5, 4.5, 4)
+  indep <- 1:7
+  evalpoints <- c(
+    0.5, 1, 1.5, 2, 2.5,
+    3, 3.5, 4, 4.5, 5,
+    5.5, 6, 6.5
+  )
+  for (i in evalpoints) {
+    print(cmr(i, indep, dep))
+  }
+}
+```
+
+<!-- source: docs/articles/Hessians.md -->
+# Hessians and Hessian-vector products
+
+## Overview
+
+| Function | Result | Cost |
+|----|----|----|
+| `hessian(f, x[, data])` | n x n matrix | n sweeps over the tape |
+| `hvp(f, x, v[, data])` | `H %*% v`, vector of length n | one sweep |
+
+`f` is an inner function mapping a double vector to a scalar double.
+`data` is passed to `f` unchanged, as for `jacobian`. Both are exact (no
+finite differences) and work in every translation: plain,
+`derivative = "forward"` and `derivative = "reverse"`.
+
+## Example: standard errors of a logistic regression
+
+``` r
+se <- function(beta, data) {
+  argtypes(beta |> type(vec(double)), data |> type(mat(double)))
+  nll <- function(beta, data) {
+    argtypes(beta |> type(vec(double)), data |> type(mat(double)))
+    returntype(double)
+    s <- 0
+    for (i in 1L:nrow(data)) {
+      eta <- beta[[1L]] * data[i, 1L] + beta[[2L]] * data[i, 2L]
+      s <- s + data[i, 3L] * eta - log(1 + exp(eta))
+    }
+    -s
+  }
+  H <- hessian(nll, beta, data)
+  sqrt(get_diag(solve(H)))
+}
+se_cpp <- ast2ast::translate(se)
+
+X <- cbind(1, c(-1, -0.5, 0, 0.5, 1, 1.5))
+y <- c(0, 0, 1, 0, 1, 1)
+beta_hat <- coef(glm(y ~ X[, 2], family = binomial))
+se_cpp(beta_hat, cbind(X, y))
+```
+
+## Hessian-vector products
+
+`hvp` gives `H %*% v` for the cost of about one gradient, without
+building `H`. It is the building block of Newton-CG and other methods
+where n is too large for the full Hessian.
+
+``` r
+f <- function(x, v) {
+  argtypes(x |> type(vec(double)), v |> type(vec(double)))
+  rosen <- function(x) {
+    argtypes(x |> type(vec(double)))
+    returntype(double)
+    100 * (x[[2L]] - x[[1L]]^2)^2 + (1 - x[[1L]])^2
+  }
+  hvp(rosen, x, v)
+}
+ast2ast::translate(f)(c(-1.2, 1), c(1, 0))
+```
+
+## Notes
+
+- `f` is recorded once with reverse mode; each direction then runs a
+  tangent sweep and a second-order reverse sweep over that recording
+  (forward-over-reverse).
+- Without `translate(derivative = "reverse")`, `f` has to be a named
+  inner function (as for `jacobian` in a plain translation).
+- All matrix operations are supported: `%*%`, `crossprod`, `tcrossprod`,
+  `solve`, `backsolve`, `forwardsolve`, `chol`, `det`.
+- As for every reverse-mode derivative, `if` branches are the ones taken
+  at `x`.
+
+<!-- source: docs/articles/InformationForPackageAuthors.md -->
+# Information for package authors
+
+## Guidance for Package Authors
+
+This section of the documentation describes how the external pointers to
+C++ function that are produced by *ast2ast* can be used in other
+packages. This information is intended for package authors who want to
+use the translated functions within their own code. Additionally, this
+section endeavors to present pertinent implementation details, providing
+valuable insights into the inner workings of the process.
+
+The headers of *ast2ast* include *RcppThread*. Therefore, a package
+using them has to add both to its DESCRIPTION:
+`LinkingTo: Rcpp, ast2ast, RcppThread`. When using
+[`Rcpp::sourceCpp`](https://rdrr.io/pkg/Rcpp/man/sourceCpp.html) the
+corresponding attribute is `// [[Rcpp::depends(ast2ast, RcppThread)]]`.
+
+## Compiling R files into a package: make_package
+
+`make_package` translates R files into the C++ code of an existing
+package, like
+[`Rcpp::compileAttributes`](https://rdrr.io/pkg/Rcpp/man/compileAttributes.html).
+The headers are copied into the package, so it does not depend on
+*ast2ast* afterwards.
+
+Place the files outside of `R/`, e.g. in `inst/tools/`:
+
+``` r
+# inst/tools/types.R
+new_type(Point, slots(x |> type(double), y |> type(double)))
+
+# inst/tools/f.R
+f <- function(p) {
+  argtypes(p |> type(Point))
+  returntype(double)
+  s <- p$x + p$y
+  helper(s)
+}
+helper <- function(s) {
+  argtypes(s |> type(double))
+  returntype(double)
+  s * 2
+}
+```
+
+``` r
+ast2ast::make_package(c("inst/tools/types.R", "inst/tools/f.R"), "f")
+```
+
+- Only `f` is exported; `helper` is internal. Several entry points:
+  `make_package(files, c("f", "g"))`, one C++ file each.
+- The files may only contain `new_type(...)` and function definitions.
+- The package needs `Imports: Rcpp`,
+  `LinkingTo: Rcpp, RcppThread, sundials` and in the NAMESPACE
+  `useDynLib(<package>, .registration = TRUE)`,
+  `importFrom(Rcpp, evalCpp)`. `make_package` checks this and reports
+  what is missing. Add `export(f)` if users should call `f`.
+- Rerun `make_package` after changing the R files.
+- Runtime errors name package, file, line and function,
+  e.g. `In 'mypkg: f.R:5 (f): ...'`.
+
+## Naming rationalization ast2ast
+
+The nomenclature of the package, ast2ast, is rooted in the abbreviation
+*ast*, signifying abstract syntax tree. Originally I planned to convert
+the abstract syntax tree of R to the C++ tree as the literature
+recommended for transpilers. However, through iterative refinement, a
+more optimal methodology emerged. The development incorporated an
+Expression Template Library in C++ known as ETR, meticulously crafted to
+mimic R. Thus, R code is translated into ETR code, which is subsequently
+compiled. The original ETR library is accessible at
+<https://github.com/Konrad1991/ETR>. It’s imperative to note that the
+version integrated into ast2ast has undergone substantial enhancements,
+amplifying its efficacy and adaptability.
+
+## Comparison of R and ETR code
+
+Displayed below is a basic bubble sort function implemented in R on the
+left, juxtaposed with its ETR counterpart on the right. It is obvious
+that the two code snippets are quite similar. Remarkably, the overall
+structure of the R code remains unaltered. Instead, the substitution of
+individual functions with their ETR equivalents forms the crux of the
+transformation.  
+In the C++ code, all functions are located in the *etr* namespace.
+Certain functions share identical names in both R and C++, such as the
+*length* function. To mitigate potential conflicts, these calls are
+modified to explicitly reference the etr namespace, resulting in
+expressions like *etr::length*. Other functions as for example *`:`* and
+*`[`* cannot be defined in C++ (at least not in the way they are used in
+R) therefore they are replaced by functions with new names
+e.g. *etr::colon* and *etr::subset*.  
+Additionally, C++ necessitates explicit declaration of variable types.
+The argument `a` keeps the vector type *Array\<Double, Buffer\>*, while
+`size` and `temp` are inferred as scalars (*etr::Integer* and
+*etr::Double* respectively), since
+[`length()`](https://rdrr.io/r/base/length.html) and single-element
+subsetting both produce scalars. A detailed explanation is deferred to
+the subsequent section.
+
+``` numberSource
+bubbleSort <- function(a) {
+  size <- length(a)
+  for (i in 1:size) {
+    for (j in 1:(size - 1)) {
+      if (a[j] > a[j + 1]) {
+        temp <- a[j]
+        a[j] <- a[j + 1]
+        a[j + 1] <- temp
+      }
+    }
+  }
+  return(a)
+}
+```
+
+``` numberSource
+#include <Rcpp.h>
+// [[Rcpp::depends(ast2ast, RcppThread)]]
+// [[Rcpp::plugins(cpp2a)]]
+#include "etr.hpp"
+// [[Rcpp::export]]
+SEXP bubbleSort(SEXP aSEXP) {
+  etr::Array<etr::Double, etr::Buffer<etr::Double>> a = aSEXP;
+  etr::Integer size;
+  etr::Double temp;
+  size = etr::length(a);
+  for (const auto i : etr::colon(etr::Double(1.0), size)) {
+    for (const auto j : etr::colon(etr::Double(1.0), (size - etr::Double(1.0)))) {
+      if (etr::subset(a, j) > etr::subset(a, j + etr::Double(1.0))) {
+        temp = etr::subset(a, j);
+        etr::subset(a, j) = etr::subset(a, j + etr::Double(1.0));
+        etr::subset(a, j + etr::Double(1.0)) = temp;
+      }
+    }
+  }
+  return(etr::Cast(a));
+}
+```
+
+### The XPtr interface
+
+The XPtr interfaces creates an external pointer which can be used in
+other C++ programs.
+
+#### First, one creates the external pointer of the R function.
+
+``` r
+f <- function(a, b) {
+  argtypes(
+    a |> type(vec(double)) |> ref(),
+    b |> type(vec(double)) |> ref()
+  )
+  c <- a + b
+  return(c)
+}
+fcpp <- ast2ast::translate(f, output = "XPtr")
+```
+
+#### Afterwards the external pointer is used in an R package
+
+``` cpp
+#include <Rcpp.h>
+// [[Rcpp::depends(ast2ast, RcppThread)]]
+// [[Rcpp::plugins(cpp2a)]]
+#include "etr.hpp"
+
+typedef etr::Array<etr::Double, etr::Buffer<etr::Double>> (*FP)(etr::Array<etr::Double, etr::Buffer<etr::Double>>& a, etr::Array<etr::Double, etr::Buffer<etr::Double>>& b);
+
+// [[Rcpp::export]]
+void call_xptr(Rcpp::XPtr<FP> ep) {
+  FP f = *ep;
+  etr::Array<etr::Double, etr::Buffer<etr::Double>> a;
+  etr::Array<etr::Double, etr::Buffer<etr::Double>> b;
+  etr::Array<etr::Double, etr::Buffer<etr::Double>> c;
+a = etr::c(etr::Double(1), etr::Double(2), etr::Double(3));
+b = etr::c(etr::Double(4), etr::Double(5), etr::Double(6));
+  c = f(a, b);
+  etr::print(c);
+}
+```
+
+#### call the function from the R package
+
+``` r
+call_xptr(fcpp)
+```
+
+    ## 5    7   9   
+
+<!-- source: docs/articles/InnerFunctionsAndTypes.md -->
+# Inner Functions and Custom Types
+
+This vignette gives a brief, combined example of two **ast2ast**
+features: functions defined *inside* the translated function (`fn`), and
+user-defined struct types (`new_type`). See the “Detailed Documentation”
+vignette for the full reference.
+
+## Defining a custom type
+
+A custom type is declared in a `types_f` helper and passed to
+[`translate()`](https://konrad1991.github.io/ast2ast/reference/translate.md)
+via `types_f =`. Each slot gets a type via `type()`:
+
+``` r
+types_f <- function() {
+  new_type(Point, slots(x |> type(double), y |> type(double)))
+}
+```
+
+On the R side, a value of this type is a named list with a matching
+`class` attribute: `structure(list(x = 1, y = 2), class = "Point")`.
+
+## An inner function operating on the type
+
+`fn()` defines a function local to `f`. It takes three positional parts:
+`argtypes(...)` (argument types), `return(...)` (return type), and a
+[`{ }`](https://rdrr.io/r/base/Paren.html) block (the function body).
+The outer function declares its own argument types with `argtypes(...)`
+as the first statement of its body:
+
+``` r
+f <- function(p, q) {
+  argtypes(
+    p |> type(Point),
+    q |> type(Point)
+  )
+  squared_dist <- fn(
+    argtypes(
+      a |> type(Point) |> const() |> ref(),
+      b |> type(Point) |> const() |> ref()
+    ),
+    return(double),
+    {
+      dx <- a$x - b$x
+      dy <- a$y - b$y
+      return(dx * dx + dy * dy)
+    }
+  )
+  return(squared_dist(p, q))
+}
+```
+
+## Translating and calling it
+
+``` r
+fcpp <- ast2ast::translate(f, types_f = types_f)
+
+p <- structure(list(x = 0, y = 0), class = "Point")
+q <- structure(list(x = 3, y = 4), class = "Point")
+fcpp(p, q) # 25
+```
+
+Inner functions may call each other (including recursively) and can be
+passed as values to functions expecting a function argument:
+[`uniroot()`](https://rdrr.io/r/stats/uniroot.html), the functionals
+`map()`, `pmap()`, [`Reduce()`](https://rdrr.io/r/base/funprog.html),
+[`Filter()`](https://rdrr.io/r/base/funprog.html),
+[`apply()`](https://rdrr.io/r/base/apply.html), and the optimizers
+`jacobian()`, `lbfgsb()`, `pso()`. Struct fields are read and written
+with `$`, and a slot can itself be a custom type or a
+`collection(TypeName)` (a vector of a custom type), enabling nested
+structs and vectors of structs.
+
+<!-- source: docs/articles/Jacobians.md -->
+# Jacobians: Dense, Coloured, Sparse and Banded
+
+## Overview
+
+| Function          | Result            | Colouring | Derivative mode    |
+|-------------------|-------------------|-----------|--------------------|
+| `jacobian`        | dense matrix      | optional  | forward or reverse |
+| `jacobian_sparse` | CSC sparse matrix | required  | forward            |
+| `jacobian_banded` | band matrix       | required  | forward            |
+
+All three take an inner function `f` mapping a double vector to a double
+vector, the point `x` and an optional `data` argument passed to `f`
+unchanged.
+
+## Example function
+
+A 1-D diffusion term: every output depends only on its neighbours, so
+the Jacobian is tridiagonal.
+
+``` r
+f <- function(x) {
+  argtypes(x |> type(vec(double)))
+  diffusion <- function(y) {
+    argtypes(y |> type(vec(double)))
+    returntype(vec(double))
+    n <- length(y)
+    out <- numeric(n)
+    out[[1L]] <- y[[2L]] - y[[1L]]
+    for (i in 2L:(n - 1L)) {
+      out[[i]] <- y[[i - 1L]] - 2 * y[[i]] * y[[i]] + y[[i + 1L]]
+    }
+    out[[n]] <- y[[n - 1L]] - y[[n]]
+    return(out)
+  }
+  return(jacobian(diffusion, x))
+}
+fcpp <- ast2ast::translate(f, derivative = "forward")
+fcpp(c(0.3, 0.7, 1.1, 0.2, 0.9, 1.4))
+```
+
+## Dense
+
+`jacobian(f, x)` returns the `m`-by-`n` matrix. In forward mode it needs
+one sweep per column, in reverse mode one sweep per row.
+
+## Colouring
+
+Columns that share no row can be computed in one forward sweep. For the
+tridiagonal example three sweeps are enough, independent of `length(x)`.
+
+- `colouring = "static", n = 6L`: the sparsity pattern is derived at
+  translation time for `length(x) == 6`. `n` has to be an integer
+  literal. If the pattern can not be derived, `jacobian` warns and falls
+  back to one sweep per column.
+- `colouring = "runtime"`: the pattern is recorded at every call from
+  one reverse-mode run of `f`. Works for any `length(x)`; `f` has to be
+  a named function.
+
+``` r
+return(jacobian(diffusion, x, colouring = "static", n = 6L))
+return(jacobian(diffusion, x, colouring = "runtime"))
+```
+
+Colouring requires `derivative = "forward"`.
+
+## Sparse and banded
+
+`jacobian_sparse` and `jacobian_banded` compute and store only the
+entries of the sparsity pattern. Thus, `colouring` is required:
+
+``` r
+J <- jacobian_sparse(diffusion, x, colouring = "static", n = 6L)
+J <- jacobian_banded(diffusion, x, colouring = "runtime")
+```
+
+Without it the translation fails:
+
+    jacobian_sparse needs colouring = "static", n = <integer literal> or colouring = "runtime"
+
+### Layouts
+
+Both are stored as in SUNDIALS, so they can be handed to its solvers
+directly.
+
+- `jacobian_sparse`: CSC, 0-based (`SUNMatrix_Sparse`). Fields `J$m`,
+  `J$n`, `J$indexptrs`, `J$indexvals`, `J$data`.
+- `jacobian_banded`: square, LAPACK band layout (`SUNMatrix_Band`).
+  Fields `J$n`, `J$mu`, `J$ml`, `J$ldim`, `J$data`; `A(i, j)` is at
+  `data[j * ldim + mu + i - j]` (0-based), `ldim = mu + ml + 1`.
+
+For the tridiagonal 6 x 6 example: `mu = ml = 1`, `ldim = 3`,
+`length(J$data) = 18`.
+
+### Returned to R
+
+Both are returned to R as a `Matrix::dgCMatrix` (package Matrix has to
+be installed):
+
+``` r
+# f from above with return(jacobian_sparse(diffusion, x, colouring = "runtime"))
+J <- fcpp(c(0.3, 0.7, 1.1, 0.2, 0.9, 1.4))
+class(J)
+# [1] "dgCMatrix"
+as.matrix(J)
+```
+
+<!-- source: docs/articles/Layouts.md -->
+# Named Vectors and Layouts
+
+## Overview
+
+A layout attaches names to a vector, matrix, array or collection. Name
+indices like `y[["pred"]]` are resolved to integer indices at
+translation time, so they cost nothing at runtime. A typo is a
+translation error with a suggestion.
+
+Layouts are declared in `types_f`, like custom types:
+
+| Declaration | Type | Borrowed type |
+|----|----|----|
+| `new_layout(L, double, names = )` | `named_vec(L)` | `named_borrow_vec(L)` |
+| `new_mat_layout(L, double, rownames = , colnames = )` | `named_mat(L)` | `named_borrow_mat(L)` |
+| `new_array_layout(L, double, dimnames = list(...))` | `named_array(L)` | `named_borrow_array(L)` |
+| `new_collection_layout(L, Struct, names = )` | `named_collection(L)` |  |
+
+Each names argument is an R expression, `NULL` (no names) or an existing
+`new_layout()`.
+
+## Named vectors
+
+``` r
+types <- function() {
+  new_layout(State, double, names = c("prey", "pred"))
+}
+f <- function(y) {
+  argtypes(y |> type(named_vec(State)))
+  y[["pred"]] <- y[["prey"]] * 2
+  return(y)
+}
+fcpp <- ast2ast::translate(f, types_f = types)
+fcpp(c(3, 0))
+# prey pred
+#    3    6
+```
+
+- Names of R arguments are checked; returned vectors carry their names.
+- The names describe a prefix: longer vectors are allowed, extra entries
+  get the name `""`.
+- `vector("State")` or a declaration (`res |> type(named_vec(State))`)
+  allocates one entry per name; `vector("State", n)` allocates `n`
+  entries.
+
+Names can come from an R expression:
+
+``` r
+state_names <- c("a", "b", "c")
+types <- function() {
+  new_layout(Abc, double, names = state_names)
+}
+```
+
+## Matrices, arrays and collections
+
+``` r
+types <- function() {
+  new_layout(State, double, names = c("prey", "pred"))
+  new_mat_layout(Result, double, rownames = c("t0", "t1"), colnames = State)
+  new_array_layout(Cube, double, dimnames = list(c("a", "b"), NULL, c("t1", "t2")))
+  new_type(Point, slots(x |> type(double), y |> type(double)))
+  new_collection_layout(Pts, Point, names = c("p1", "p2"))
+}
+```
+
+- `colnames = State` reuses the names of an existing layout.
+- `m[["t1", "pred"]]`, also mixed with numbers (`m[["t1", 2L]]`).
+- `pts[["p1"]]$x` for collections.
+- Dimnames of R arguments are checked and attached to returned objects.
+
+<!-- source: docs/articles/MemoryModel.md -->
+# The Memory Model: Copy, Borrow, Ref
+
+When does **ast2ast** duplicate your data, and when do writes inside a
+function stay visible to the caller? It depends on which boundary the
+argument crosses – and the same keyword can mean different things on
+each.
+
+Base R never faces this question: vectors and lists are copy-on-modify,
+so a change a function makes to its argument never escapes. The one
+keyword that changes that – `ref` – has no counterpart in ordinary R, so
+it is worth being precise about where it applies.
+
+## Boundary 1 – R calls the translated function
+
+The argument arrives as a `SEXP` (an ordinary R object) and is turned
+into an `etr` vector before the body runs.
+
+default
+![](data:image/svg+xml;base64,PHN2ZyBjbGFzcz0iZGlhZ3JhbSIgdmlld2JveD0iMCAwIDI2MCAyNzAiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iUiBjYWxscyB0aGUgdHJhbnNsYXRlZCBmdW5jdGlvbjsgdGhlIFNFWFAgY29udGVudHMgYXJlIGNvcGllZCBpbnRvIHRoZSBmdW5jdGlvbiYjMzk7cyBvd24gdmVjdG9yIGF0IGEgbmV3IGFkZHJlc3MsIHNvIHRoZSBjYWxsZXImIzM5O3MgUiB2ZWN0b3IgaXMgdW5jaGFuZ2VkIGFmdGVyIHRoZSBjYWxsLiI+PHJlY3QgY2xhc3M9InN1cmYgcnVsZS1zdHJva2UiIHg9Ijg4IiB5PSI4IiB3aWR0aD0iODQiIGhlaWdodD0iMzIiIHJ4PSI1IiBzdHJva2Utd2lkdGg9IjEuMiIgLz48dGV4dCBjbGFzcz0idmFsIiB4PSIxMzAiIHk9IjI0IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj52ZWM8L3RleHQ+PHRleHQgY2xhc3M9InN1YiIgeD0iMTMwIiB5PSIzNSIgdGV4dC1hbmNob3I9Im1pZGRsZSI+aW4gUjwvdGV4dD48bGluZSB4MT0iMTMwIiB5MT0iNDIiIHgyPSIxMzAiIHkyPSI1OSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMS40Ij48L2xpbmU+PHBvbHlnb24gcG9pbnRzPSIxMzAsNjIgMTI2LDU0IDEzNCw1NCIgZmlsbD0iY3VycmVudENvbG9yIj48L3BvbHlnb24+PHRleHQgY2xhc3M9ImNhcCIgeD0iMTM4IiB5PSI1NCIgdGV4dC1hbmNob3I9InN0YXJ0Ij5ob2xkczwvdGV4dD48cmVjdCBjbGFzcz0ic3VyZiBydWxlLXN0cm9rZSIgeD0iMjQiIHk9IjY0IiB3aWR0aD0iMjEyIiBoZWlnaHQ9IjQyIiByeD0iNSIgc3Ryb2tlLXdpZHRoPSIxLjIiIC8+PHRleHQgY2xhc3M9InZhbCBtb25vIiB4PSIxMzAiIHk9Ijg0IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5bOSwgNSwKNl08L3RleHQ+PHRleHQgY2xhc3M9InN1YiBtb25vIiB4PSIxMzAiIHk9Ijk3IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5TRVhQIGRhdGEgwrcKMHjigKZkMmIwPC90ZXh0PjxsaW5lIHgxPSIxMzAiIHkxPSIxMDgiIHgyPSIxMzAiIHkyPSIxNTAiIHN0cm9rZT0iY3VycmVudENvbG9yIiBzdHJva2Utd2lkdGg9IjEuNCIgc3Ryb2tlLWRhc2hhcnJheT0iNCAzIj48L2xpbmU+PHBvbHlnb24gcG9pbnRzPSIxMzAsMTUzIDEyNiwxNDUgMTM0LDE0NSIgZmlsbD0iY3VycmVudENvbG9yIj48L3BvbHlnb24+PHRleHQgY2xhc3M9ImNhcCIgeD0iMTQwIiB5PSIxMzMiIHRleHQtYW5jaG9yPSJzdGFydCI+Y29weSBvbgpjYWxsPC90ZXh0PjxyZWN0IGNsYXNzPSJzdXJmIHJ1bGUtc3Ryb2tlIiB4PSIyNCIgeT0iMTU1IiB3aWR0aD0iMjEyIiBoZWlnaHQ9IjQyIiByeD0iNSIgc3Ryb2tlLXdpZHRoPSIxLjIiIC8+PHRleHQgY2xhc3M9InZhbCBtb25vIiB4PSIxMzAiIHk9IjE3NSIgdGV4dC1hbmNob3I9Im1pZGRsZSI+WzksIDUsCjZdPC90ZXh0Pjx0ZXh0IGNsYXNzPSJzdWIgbW9ubyIgeD0iMTMwIiB5PSIxODgiIHRleHQtYW5jaG9yPSJtaWRkbGUiPmZyZXNoIGNvcHkgwrcKMHjigKYyMmIwPC90ZXh0PjxsaW5lIHgxPSIxMzAiIHkxPSIyMzgiIHgyPSIxMzAiIHkyPSIyMDIiIHN0cm9rZT0iY3VycmVudENvbG9yIiBzdHJva2Utd2lkdGg9IjEuNCI+PC9saW5lPjxwb2x5Z29uIHBvaW50cz0iMTMwLDE5OSAxMjYsMjA3IDEzNCwyMDciIGZpbGw9ImN1cnJlbnRDb2xvciI+PC9wb2x5Z29uPjx0ZXh0IGNsYXNzPSJjYXAiIHg9IjEzOCIgeT0iMjIzIiB0ZXh0LWFuY2hvcj0ic3RhcnQiPmhvbGRzPC90ZXh0PjxyZWN0IGNsYXNzPSJzdXJmIHJ1bGUtc3Ryb2tlIiB4PSI4OCIgeT0iMjM4IiB3aWR0aD0iODQiIGhlaWdodD0iMzIiIHJ4PSI1IiBzdHJva2Utd2lkdGg9IjEuMiIgLz48dGV4dCBjbGFzcz0idmFsIiB4PSIxMzAiIHk9IjI1NCIgdGV4dC1hbmNob3I9Im1pZGRsZSI+eDwvdGV4dD48dGV4dCBjbGFzcz0ic3ViIiB4PSIxMzAiIHk9IjI2NSIgdGV4dC1hbmNob3I9Im1pZGRsZSI+aW4gZjwvdGV4dD48L3N2Zz4=)
+
+**Copied.** The `SEXP` contents land in `f`’s own vector at a new
+address. Your R vector is unchanged after the call.
+
+borrow_vec(double)
+![](data:image/svg+xml;base64,PHN2ZyBjbGFzcz0iZGlhZ3JhbSIgdmlld2JveD0iMCAwIDI2MCAyNzAiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iV2l0aCBib3Jyb3dfdmVjLCB0aGUgZnVuY3Rpb24mIzM5O3MgdmVjdG9yIGFuZCB0aGUgY2FsbGVyJiMzOTtzIFIgdmVjdG9yIGJvdGggcG9pbnQgdG8gb25lIGJ1ZmZlciBhdCB0aGUgc2FtZSBhZGRyZXNzOyBubyBkYXRhIGlzIGNvcGllZCwgYW5kIHdpdGhvdXQgY29uc3QgYSB3cml0ZSByZWFjaGVzIHRoZSBjYWxsZXImIzM5O3Mgc3RvcmFnZS4iPjxyZWN0IGNsYXNzPSJzdXJmIHJ1bGUtc3Ryb2tlIiB4PSI4OCIgeT0iMTQiIHdpZHRoPSI4NCIgaGVpZ2h0PSIzMiIgcng9IjUiIHN0cm9rZS13aWR0aD0iMS4yIiAvPjx0ZXh0IGNsYXNzPSJ2YWwiIHg9IjEzMCIgeT0iMzAiIHRleHQtYW5jaG9yPSJtaWRkbGUiPnZlYzwvdGV4dD48dGV4dCBjbGFzcz0ic3ViIiB4PSIxMzAiIHk9IjQxIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5pbiBSPC90ZXh0PjxsaW5lIHgxPSIxMzAiIHkxPSI0OCIgeDI9IjEzMCIgeTI9Ijg2IiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIxLjQiPjwvbGluZT48cG9seWdvbiBwb2ludHM9IjEzMCw4OSAxMjYsODEgMTM0LDgxIiBmaWxsPSJjdXJyZW50Q29sb3IiPjwvcG9seWdvbj48dGV4dCBjbGFzcz0iY2FwIiB4PSIxMzgiIHk9IjcwIiB0ZXh0LWFuY2hvcj0ic3RhcnQiPnBvaW50cyB0bzwvdGV4dD48cmVjdCBjbGFzcz0ic29mdC1maWxsIGEtc3Ryb2tlIiB4PSIyNiIgeT0iOTEiIHdpZHRoPSIyMDgiIGhlaWdodD0iODgiIHJ4PSI3IiBzdHJva2Utd2lkdGg9IjEuNiIgLz48dGV4dCBjbGFzcz0iYS10ZXh0IGxibCIgeD0iMTMwIiB5PSIxMTciIHRleHQtYW5jaG9yPSJtaWRkbGUiPm9uZQpidWZmZXIsIHR3byBuYW1lczwvdGV4dD48dGV4dCBjbGFzcz0idmFsIG1vbm8iIHg9IjEzMCIgeT0iMTQwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5bOSwgNSwKNl08L3RleHQ+PHRleHQgY2xhc3M9InN1YiBtb25vIiB4PSIxMzAiIHk9IjE1NiIgdGV4dC1hbmNob3I9Im1pZGRsZSI+U0VYUCBkYXRhIMK3CjB44oCmZDJiMDwvdGV4dD48bGluZSB4MT0iMTMwIiB5MT0iMjIyIiB4Mj0iMTMwIiB5Mj0iMTg0IiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIxLjQiPjwvbGluZT48cG9seWdvbiBwb2ludHM9IjEzMCwxODEgMTI2LDE4OSAxMzQsMTg5IiBmaWxsPSJjdXJyZW50Q29sb3IiPjwvcG9seWdvbj48dGV4dCBjbGFzcz0iY2FwIiB4PSIxMzgiIHk9IjIwNCIgdGV4dC1hbmNob3I9InN0YXJ0Ij5wb2ludHMgdG88L3RleHQ+PHJlY3QgY2xhc3M9InN1cmYgcnVsZS1zdHJva2UiIHg9Ijg4IiB5PSIyMjQiIHdpZHRoPSI4NCIgaGVpZ2h0PSIzMiIgcng9IjUiIHN0cm9rZS13aWR0aD0iMS4yIiAvPjx0ZXh0IGNsYXNzPSJ2YWwiIHg9IjEzMCIgeT0iMjQwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj54PC90ZXh0Pjx0ZXh0IGNsYXNzPSJzdWIiIHg9IjEzMCIgeT0iMjUzIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5pbiBmPC90ZXh0Pjwvc3ZnPg==)
+
+**Shared.** `f`’s vector points straight into R’s `SEXP` buffer – same
+address, no copy. Without `const()`, a write here reaches the caller’s
+storage.
+
+``` r
+scale_inplace <- function(v, k) {
+  argtypes(
+    v |> type(borrow_vec(double)),
+    k |> type(double)
+  )
+  for (i in seq_len(length(v))) {
+    v[[i]] <- v[[i]] * k
+  }
+  return(v)
+}
+f <- ast2ast::translate(scale_inplace)
+
+x <- c(1, 2, 3)
+f(x, 10)
+x   # c(10, 20, 30): x itself was modified, because f borrowed its buffer
+```
+
+Drop the `borrow_vec` – plain `v |> type(vec(double))` – and `x` stays
+`c(1, 2, 3)`: the function worked on a copy.
+
+## Boundary 2 – inside f, calling an inner fn()
+
+The argument is already an `etr` object, not a `SEXP` – so `ref()` works
+here whatever `output` you translate to. In this sense inner `fn()`
+arguments behave like `XPtr` arguments.
+
+default
+![](data:image/svg+xml;base64,PHN2ZyBjbGFzcz0iZGlhZ3JhbSIgdmlld2JveD0iMCAwIDI2MCAyNzAiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iUGFzc2luZyBhIHZhbHVlIHRvIGFuIGlubmVyIGZuOyB0aGUgaW5uZXIgZnVuY3Rpb24gcmVjZWl2ZXMgaXRzIG93biBjb3B5IG9mIHRoZSBldHIgb2JqZWN0IGF0IGEgbmV3IGFkZHJlc3MsIGFuZCBpdHMgd3JpdGVzIHN0YXkgaW5zaWRlIGl0LiI+PHJlY3QgY2xhc3M9InN1cmYgcnVsZS1zdHJva2UiIHg9Ijg4IiB5PSI4IiB3aWR0aD0iODQiIGhlaWdodD0iMzIiIHJ4PSI1IiBzdHJva2Utd2lkdGg9IjEuMiIgLz48dGV4dCBjbGFzcz0idmFsIiB4PSIxMzAiIHk9IjI0IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj52ZWM8L3RleHQ+PHRleHQgY2xhc3M9InN1YiIgeD0iMTMwIiB5PSIzNSIgdGV4dC1hbmNob3I9Im1pZGRsZSI+aW4gZjwvdGV4dD48bGluZSB4MT0iMTMwIiB5MT0iNDIiIHgyPSIxMzAiIHkyPSI1OSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iMS40Ij48L2xpbmU+PHBvbHlnb24gcG9pbnRzPSIxMzAsNjIgMTI2LDU0IDEzNCw1NCIgZmlsbD0iY3VycmVudENvbG9yIj48L3BvbHlnb24+PHRleHQgY2xhc3M9ImNhcCIgeD0iMTM4IiB5PSI1NCIgdGV4dC1hbmNob3I9InN0YXJ0Ij5ob2xkczwvdGV4dD48cmVjdCBjbGFzcz0ic3VyZiBydWxlLXN0cm9rZSIgeD0iMjQiIHk9IjY0IiB3aWR0aD0iMjEyIiBoZWlnaHQ9IjQyIiByeD0iNSIgc3Ryb2tlLXdpZHRoPSIxLjIiIC8+PHRleHQgY2xhc3M9InZhbCBtb25vIiB4PSIxMzAiIHk9Ijg0IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5bOSwgNSwKNl08L3RleHQ+PHRleHQgY2xhc3M9InN1YiBtb25vIiB4PSIxMzAiIHk9Ijk3IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5ldHIKb2JqZWN0IMK3IDB44oCmZDJiMDwvdGV4dD48bGluZSB4MT0iMTMwIiB5MT0iMTA4IiB4Mj0iMTMwIiB5Mj0iMTUwIiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIxLjQiIHN0cm9rZS1kYXNoYXJyYXk9IjQgMyI+PC9saW5lPjxwb2x5Z29uIHBvaW50cz0iMTMwLDE1MyAxMjYsMTQ1IDEzNCwxNDUiIGZpbGw9ImN1cnJlbnRDb2xvciI+PC9wb2x5Z29uPjx0ZXh0IGNsYXNzPSJjYXAiIHg9IjE0MCIgeT0iMTMzIiB0ZXh0LWFuY2hvcj0ic3RhcnQiPmNvcHkgb24KY2FsbDwvdGV4dD48cmVjdCBjbGFzcz0ic3VyZiBydWxlLXN0cm9rZSIgeD0iMjQiIHk9IjE1NSIgd2lkdGg9IjIxMiIgaGVpZ2h0PSI0MiIgcng9IjUiIHN0cm9rZS13aWR0aD0iMS4yIiAvPjx0ZXh0IGNsYXNzPSJ2YWwgbW9ubyIgeD0iMTMwIiB5PSIxNzUiIHRleHQtYW5jaG9yPSJtaWRkbGUiPls5LCA1LAo2XTwvdGV4dD48dGV4dCBjbGFzcz0ic3ViIG1vbm8iIHg9IjEzMCIgeT0iMTg4IiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5mcmVzaCBjb3B5IMK3CjB44oCmMjJiMDwvdGV4dD48bGluZSB4MT0iMTMwIiB5MT0iMjM4IiB4Mj0iMTMwIiB5Mj0iMjAyIiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIxLjQiPjwvbGluZT48cG9seWdvbiBwb2ludHM9IjEzMCwxOTkgMTI2LDIwNyAxMzQsMjA3IiBmaWxsPSJjdXJyZW50Q29sb3IiPjwvcG9seWdvbj48dGV4dCBjbGFzcz0iY2FwIiB4PSIxMzgiIHk9IjIyMyIgdGV4dC1hbmNob3I9InN0YXJ0Ij5ob2xkczwvdGV4dD48cmVjdCBjbGFzcz0ic3VyZiBydWxlLXN0cm9rZSIgeD0iODgiIHk9IjIzOCIgd2lkdGg9Ijg0IiBoZWlnaHQ9IjMyIiByeD0iNSIgc3Ryb2tlLXdpZHRoPSIxLjIiIC8+PHRleHQgY2xhc3M9InZhbCIgeD0iMTMwIiB5PSIyNTQiIHRleHQtYW5jaG9yPSJtaWRkbGUiPnk8L3RleHQ+PHRleHQgY2xhc3M9InN1YiIgeD0iMTMwIiB5PSIyNjUiIHRleHQtYW5jaG9yPSJtaWRkbGUiPmluIGc8L3RleHQ+PC9zdmc+)
+
+**Copied.** The inner function `g` gets its own copy of the `etr`
+object. Whatever `g` writes stays in `g`.
+
+y \|\> type(vec(double)) \|\> ref()
+![](data:image/svg+xml;base64,PHN2ZyBjbGFzcz0iZGlhZ3JhbSIgdmlld2JveD0iMCAwIDI2MCAyNzAiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iV2l0aCByZWYsIHRoZSBpbm5lciBmdW5jdGlvbiBhbmQgaXRzIGNhbGxlciBib3RoIG5hbWUgb25lIGV0ciBvYmplY3Q7IGFmdGVyIHRoZSBpbm5lciBmdW5jdGlvbiByZXR1cm5zLCB0aGUgY2hhbmdlcyBhcmUgc3RpbGwgdGhlcmUsIHVubGlrZSBub3JtYWwgUi4iPjxyZWN0IGNsYXNzPSJzdXJmIHJ1bGUtc3Ryb2tlIiB4PSI4OCIgeT0iMTQiIHdpZHRoPSI4NCIgaGVpZ2h0PSIzMiIgcng9IjUiIHN0cm9rZS13aWR0aD0iMS4yIiAvPjx0ZXh0IGNsYXNzPSJ2YWwiIHg9IjEzMCIgeT0iMzAiIHRleHQtYW5jaG9yPSJtaWRkbGUiPnZlYzwvdGV4dD48dGV4dCBjbGFzcz0ic3ViIiB4PSIxMzAiIHk9IjQxIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIj5pbiBmPC90ZXh0PjxsaW5lIHgxPSIxMzAiIHkxPSI0OCIgeDI9IjEzMCIgeTI9Ijg2IiBzdHJva2U9ImN1cnJlbnRDb2xvciIgc3Ryb2tlLXdpZHRoPSIxLjQiPjwvbGluZT48cG9seWdvbiBwb2ludHM9IjEzMCw4OSAxMjYsODEgMTM0LDgxIiBmaWxsPSJjdXJyZW50Q29sb3IiPjwvcG9seWdvbj48dGV4dCBjbGFzcz0iY2FwIiB4PSIxMzgiIHk9IjcwIiB0ZXh0LWFuY2hvcj0ic3RhcnQiPnBvaW50cyB0bzwvdGV4dD48cmVjdCBjbGFzcz0ic29mdC1maWxsIGEtc3Ryb2tlIiB4PSIyNiIgeT0iOTEiIHdpZHRoPSIyMDgiIGhlaWdodD0iODgiIHJ4PSI3IiBzdHJva2Utd2lkdGg9IjEuNiIgLz48dGV4dCBjbGFzcz0iYS10ZXh0IGxibCIgeD0iMTMwIiB5PSIxMTciIHRleHQtYW5jaG9yPSJtaWRkbGUiPnNhbWUKb2JqZWN0LCB0d28gbmFtZXM8L3RleHQ+PHRleHQgY2xhc3M9InZhbCBtb25vIiB4PSIxMzAiIHk9IjE0MCIgdGV4dC1hbmNob3I9Im1pZGRsZSI+WzksIDUsCjZdPC90ZXh0Pjx0ZXh0IGNsYXNzPSJzdWIgbW9ubyIgeD0iMTMwIiB5PSIxNTYiIHRleHQtYW5jaG9yPSJtaWRkbGUiPmV0ciBvYmplY3QgwrcKMHjigKZkMmIwPC90ZXh0PjxsaW5lIHgxPSIxMzAiIHkxPSIyMjIiIHgyPSIxMzAiIHkyPSIxODQiIHN0cm9rZT0iY3VycmVudENvbG9yIiBzdHJva2Utd2lkdGg9IjEuNCI+PC9saW5lPjxwb2x5Z29uIHBvaW50cz0iMTMwLDE4MSAxMjYsMTg5IDEzNCwxODkiIGZpbGw9ImN1cnJlbnRDb2xvciI+PC9wb2x5Z29uPjx0ZXh0IGNsYXNzPSJjYXAiIHg9IjEzOCIgeT0iMjA0IiB0ZXh0LWFuY2hvcj0ic3RhcnQiPnBvaW50cyB0bzwvdGV4dD48cmVjdCBjbGFzcz0ic3VyZiBydWxlLXN0cm9rZSIgeD0iODgiIHk9IjIyNCIgd2lkdGg9Ijg0IiBoZWlnaHQ9IjMyIiByeD0iNSIgc3Ryb2tlLXdpZHRoPSIxLjIiIC8+PHRleHQgY2xhc3M9InZhbCIgeD0iMTMwIiB5PSIyNDAiIHRleHQtYW5jaG9yPSJtaWRkbGUiPnk8L3RleHQ+PHRleHQgY2xhc3M9InN1YiIgeD0iMTMwIiB5PSIyNTMiIHRleHQtYW5jaG9yPSJtaWRkbGUiPmluIGc8L3RleHQ+PC9zdmc+)
+
+**Shared.** `g` works on the caller’s object itself. After `g` returns,
+the changes are still there – the one place ast2ast behaves unlike base
+R.
+
+``` r
+demo <- function(v) {
+  argtypes(v |> type(vec(double)))
+
+  double_it <- fn(
+    argtypes(out |> type(vec(double)) |> ref()),
+    return(void),
+    {
+      for (i in seq_len(length(out))) {
+        out[[i]] <- out[[i]] * 2
+      }
+    }
+  )
+
+  double_it(v)   # v is filled in place -- no copy, no allocation
+  return(v)
+}
+f <- ast2ast::translate(demo)
+f(c(1, 2, 3))    # c(2, 4, 6)
+```
+
+Without `|> ref()` on `out`, `double_it` would double a private copy and
+`v` would come back unchanged. This is the mechanism behind the
+“preallocate a buffer once, let an inner function fill it every
+iteration” pattern – it removes a per-call allocation from hot loops.
+
+note`ref()` on an argument of the *outer* function is ignored, with a
+warning. Converting R’s `SEXP` into an `etr` object has already
+happened, so there is no shared handle left to pass by reference. Use
+`borrow_vec()` / `borrow_mat()` to skip the copy at that boundary.
+
+## In one table
+
+| Keyword | Boundary | Copies the data | Writes visible to caller |
+|----|----|:--:|:--:|
+| *(default)* | R → translated `f` | yes | no |
+| `borrow_vec()` / `borrow_mat()` | R → translated `f` | no | yes † |
+| *(default)* | `f` → inner `fn()` | yes | no |
+| `\|> ref()` | `f` → inner `fn()` | no | yes |
+| `\|> ref()` | R → translated `f` | -- ignored, warning -- |  |
+
+† unless the argument is also marked `const()`.
+
+## The short version
+
+**borrow** = don’t copy the data. **ref** = don’t copy the object.
+
+The observable rule, without pointers or `SEXP` in it: a *copied*
+argument’s changes stop at the function; a *shared* argument’s changes
+are still there after it returns. The addresses in the figures are
+shortened from a real run of `vec <- c(9, 5, 6)` – `0x...d2b0` is its
+storage, `0x...22b0` a fresh allocation.
+
+<!-- source: docs/articles/RandomNumbers.md -->
+# Random numbers
+
+## Overview
+
+ast2ast has no global seed. Random numbers come from engine and
+distribution objects that live inside the translated function. The
+numbers are the same as those of R after `set.seed(seed)` with the
+default [`RNGkind()`](https://rdrr.io/r/base/Random.html). `normal` and
+`dnorm` can differ from R in the last bit when the compiler uses fused
+multiply-add (FMA) and R was built without it.
+
+| Function | Result | R equivalent |
+|----|----|----|
+| `mersenne_twister(seed)` | engine | `set.seed(seed)` |
+| `normal(engine, mean = 0, sd = 1)` | distribution |  |
+| `uniform(engine, min = 0, max = 1)` | distribution |  |
+| `draw(dist, n)` | double vector of length `n` | `rnorm(n, mean, sd)` / `runif(n, min, max)` |
+| `sample(engine, x, size, replace, prob)` | vector, base type of `x` | `sample(...)` |
+| `sample_int(engine, n, size, replace, prob)` | integer vector | `sample.int(...)` |
+| `dnorm(x, mean, sd, log)` | density | `dnorm(...)` |
+| `dunif(x, min, max, log)` | density | `dunif(...)` |
+
+## Drawing numbers
+
+``` r
+f <- function(seed) {
+  argtypes(seed |> type(int))
+  e <- mersenne_twister(seed)
+  d <- normal(e, mean = 2, sd = 0.5)
+  draw(d, 5L)
+}
+fcpp <- ast2ast::translate(f)
+fcpp(1L)
+
+set.seed(1)
+rnorm(5, 2, 0.5) # same numbers
+```
+
+Every `draw()` advances the engine of the distribution, so two calls
+give different numbers, exactly as two calls of `rnorm`.
+
+`mean`, `sd`, `min`, `max` and `seed` can be read with `$` (`d$mean`,
+`e$seed`) but not written.
+
+## Sampling
+
+`sample` and `sample_int` take the engine as first argument. All three
+variants of R are supported: without replacement, with replacement and
+with `prob`.
+
+``` r
+f <- function(x, p) {
+  argtypes(x |> type(vec(double)), p |> type(vec(double)))
+  e <- mersenne_twister(6L)
+  sample(e, x, 10L, TRUE, p)
+}
+x <- c(1.5, 2.5, 3.5, 4.5, 5.5)
+p <- c(1, 1, 2, 2, 1)
+ast2ast::translate(f)(x, p)
+
+set.seed(6)
+sample(x, 10, TRUE, p) # identical
+```
+
+As in R, a single number `x >= 1` means `sample(1:x)`.
+
+## Densities
+
+`dnorm` and `dunif` are recycled as in R; the result is a scalar if `x`
+and the parameters are scalars. They work in every translation; `dnorm`
+has derivatives w.r.t. `x`, `mean` and `sd`, `dunif` w.r.t. `min` and
+`max`. This makes them usable in log-likelihoods for `lbfgsb`, `hessian`
+or HMC.
+
+``` r
+nll <- function(theta, y) {
+  argtypes(theta |> type(vec(double)), y |> type(vec(double)))
+  -sum(dnorm(y, theta[[1L]], exp(theta[[2L]]), log = TRUE))
+}
+fcpp <- ast2ast::translate(nll, derivative = "reverse")
+
+set.seed(1)
+y <- rnorm(50, mean = 3, sd = 2)
+theta <- c(3, log(2))
+fcpp(theta, y)
+-sum(dnorm(y, 3, 2, log = TRUE)) # same value
+```
+
+## Each distribution owns its engine
+
+`normal(e)` and `uniform(e)` store a **copy** of `e`. Consequences:
+
+- Two distributions created from the same engine produce the same
+  stream.
+
+  ``` r
+  f <- function() {
+    e <- mersenne_twister(3L)
+    a <- normal(e)
+    b <- normal(e)
+    c(draw(a, 3L), draw(b, 3L)) # rep(rnorm(3), 2) after set.seed(3)
+  }
+  ```
+
+  Use different seeds for independent streams.
+
+- Drawing from `a` does not advance `e`, and `sample(e, ...)` does not
+  advance `a`.
+
+- Mixing distributions is therefore not identical to R. In R,
+  `rnorm(2); runif(2)` share one stream; in ast2ast each distribution
+  has its own.
+
+## Passing to inner functions
+
+Pass engines and distributions with `ref()`. Passed by value, the inner
+function draws from a copy, and the caller later draws the same numbers
+again. ast2ast warns at translation time in this case.
+
+``` r
+f <- function() {
+  g <- function(d) {
+    argtypes(d |> type(normal) |> ref())
+    returntype(vec(double))
+    draw(d, 2L)
+  }
+  d <- normal(mersenne_twister(9L))
+  c(g(d), g(d)) # rnorm(4) after set.seed(9)
+}
+```
+
+A `const()` parameter is an error, since drawing changes the object.
+
+## Order of evaluation
+
+C++ does not specify the order in which function arguments are evaluated
+(GCC evaluates right to left); R evaluates left to right. With several
+draws in one expression the result can therefore differ from R:
+
+``` r
+f <- function() {
+  d <- normal(mersenne_twister(1L))
+  c(draw(d, 2L), draw(d, 2L)) # the two halves may be swapped
+}
+```
+
+Assign each draw to a variable first:
+
+``` r
+f <- function() {
+  d <- normal(mersenne_twister(1L))
+  a <- draw(d, 2L)
+  b <- draw(d, 2L)
+  c(a, b) # rnorm(4) after set.seed(1)
+}
+```
+
+## Limitations
+
+- Engines and distributions cannot be passed from R or returned to R.
+- The type names `mersenne_twister`, `normal` and `uniform` are
+  reserved; `new_type()` cannot reuse them.
+- Only the Mersenne-Twister engine and the normal and uniform
+  distribution are available. No `p*`/`q*` functions yet.
+- `sample` without replacement and without `prob` differs from R for
+  `x > 1e7` and `size <= x / 2` (R then uses hashing).
+
+<!-- source: docs/articles/Sampling.md -->
+# Bayesian sampling with nuts
+
+## Overview
+
+``` r
+nuts(f, theta0, n_warmup, n_samples, n_chains, seed,
+     options = nuts_options()[, data])
+```
+
+`nuts` draws samples from a posterior with the No-U-Turn sampler (NUTS):
+
+- `f` is an inner function that maps a double vector (and optionally
+  `data`) to the log posterior density.
+- A constant offset in `f` does not matter.
+- The gradient comes from reverse-mode AD.
+- During warmup, `nuts` tunes the step size and a diagonal mass matrix,
+  in the same way as Stan.
+
+| Argument | Meaning |
+|----|----|
+| `theta0` | starting point of every chain (double vector) |
+| `n_warmup` | warmup iterations per chain; they are not returned |
+| `n_samples` | draws per chain |
+| `n_chains` | number of chains |
+| `seed` | chain `k` (0-based) uses the seeds `seed + 2k` and `seed + 2k + 1` |
+| `options` | `nuts_options()`, see below |
+| `data` | passed to `f` unchanged, as for `gradient` |
+
+## Example: logistic regression
+
+``` r
+posterior <- function(beta0, data) {
+  argtypes(beta0 |> type(vec(double)), data |> type(mat(double)))
+  log_post <- function(beta, data) {
+    argtypes(beta |> type(vec(double)), data |> type(mat(double)))
+    returntype(double)
+    s <- 0
+    for (i in 1L:nrow(data)) {
+      eta <- beta[[1L]] * data[i, 1L] + beta[[2L]] * data[i, 2L]
+      s <- s + data[i, 3L] * eta - log(1 + exp(eta))
+    }
+    # prior: beta ~ N(0, 5^2)
+    s - 0.5 * sum((beta / 5)^2)
+  }
+  nuts(log_post, beta0, 1000L, 1000L, 4L, 42L, nuts_options(), data)
+}
+posterior_cpp <- ast2ast::translate(posterior)
+
+X <- cbind(1, c(-1, -0.5, 0, 0.5, 1, 1.5))
+y <- c(0, 0, 1, 0, 1, 1)
+res <- posterior_cpp(c(0, 0), cbind(X, y))
+apply(res$draws, 3, mean)
+sum(res$divergent)
+```
+
+## Result
+
+`nuts` returns a `nuts_result`, which is a list in R:
+
+| Field | Shape | Content |
+|----|----|----|
+| `draws` | `n_samples x n_chains x length(theta0)` | the draws |
+| `lp` | `n_samples x n_chains` | `f` at the draws |
+| `accept_stat` | `n_samples x n_chains` | mean acceptance probability of the trajectory |
+| `treedepth` | `n_samples x n_chains` | tree depth |
+| `n_leapfrog` | `n_samples x n_chains` | leapfrog steps, one gradient each |
+| `divergent` | `n_samples x n_chains` | divergent transition |
+| `step_size` | `n_chains` | step size after warmup |
+| `inv_metric` | `length(theta0) x n_chains` | diagonal of the inverse mass matrix |
+
+`draws` has the layout that package posterior expects:
+
+``` r
+posterior::summarise_draws(posterior::as_draws_array(res$draws))
+```
+
+`nuts` warns if
+
+- transitions were divergent,
+- transitions reached `max_treedepth`,
+- the largest (split) Rhat is above 1.05.
+
+## Options
+
+``` r
+nuts_options(max_treedepth = 10L, target_accept = 0.8, step_size = 1,
+             adapt_mass = TRUE, n_threads = 1L)
+```
+
+- **`max_treedepth`:** a trajectory has at most `2^max_treedepth`
+  leapfrog steps.
+- **`target_accept`:** during warmup, the step size is tuned towards
+  this mean acceptance. Raise it (for example to 0.95) if there are
+  divergent transitions.
+- **`step_size`:** the initial step size. With `n_warmup = 0` it is used
+  as is.
+- **`adapt_mass`:** whether warmup estimates the diagonal mass matrix
+  from the draws.
+- **`n_threads`:** the chains run on up to `n_threads` threads. The
+  draws are the same for every `n_threads`.
+
+## ODE models
+
+`f` may call `cvode` or `ida`. The gradient then comes from forward
+sensitivities or the adjoint method (`sensitivity` in `cvode_options` /
+`ida_options`). The ODE parameters are usually sampled on the log scale:
+
+``` r
+log_post <- function(theta, data) {
+  # ...
+  p <- exp(theta)
+  sol <- c(cvode(rhs, y0, times, p))
+  -0.5 * sum(((sol - data) / sigma)^2) - 0.5 * sum((theta - prior_mean)^2)
+}
+```
+
+If the solver fails, for example because there are too many steps at
+extreme parameters, `nuts` counts the step as a divergent transition and
+rejects it; the run continues.
+
+## Notes
+
+- **Errors:** Other errors inside `f`, such as
+  [`stop()`](https://rdrr.io/r/base/stop.html) or an index out of
+  bounds, stop the sampler with the usual message.
+- **Starting point:** `f` has to be finite at `theta0`.
+- **Constrained parameters:** Transform them by hand.
+  - Example for `sigma > 0`: sample `log_sigma`, use
+    `sigma <- exp(log_sigma)` and add `log_sigma` (the log-Jacobian) to
+    the log posterior.
+- **Thread-safe functions only:** `f` may not call functions that are
+  not thread safe (`lbfgsb`), because the chains can run in parallel.
+- **Translation:** Without `translate(derivative = "reverse")`, `f` has
+  to be a named inner function, as for `gradient`.
+- **Threads and SMT:** RcppThread binds each worker thread to one
+  logical CPU. On machines with SMT, consecutive logical CPUs often
+  belong to the same physical core, so `n_threads` threads may run on
+  only half as many physical cores.
+
+<!-- source: docs/articles/TinyStates.md -->
+# Derivatives at Tiny States: Michaelis-Menten
+
+## The problem in one sentence
+
+Two ways of writing the same rate law can give the same value but a
+different derivative in floating point: the one with a state in the
+denominator of a denominator breaks down when that state gets tiny.
+
+## Michaelis-Menten
+
+The Michaelis-Menten rate of an enzyme with substrate concentration `S`:
+
+``` math
+v = \frac{v_{max} \, S}{K_m + S}
+```
+
+Dividing numerator and denominator by `S` gives a form often found in
+model code:
+
+``` math
+v = \frac{v_{max}}{1 + K_m / S}
+```
+
+Mathematically both are the same function, and its derivative
+
+``` math
+\frac{dv}{dS} = \frac{v_{max} \, K_m}{(K_m + S)^2}
+```
+
+is finite for every `S >= 0`.
+
+## What goes wrong at tiny `S`
+
+In ODE and DAE models concentrations can become very small,
+e.g. `S = 1e-200`, or exactly 0. For the second form:
+
+- value: `Km / S = 5e199`, so `v = vmax / (1 + 5e199)`, a tiny finite
+  number. Nothing unusual.
+- derivative (forward or reverse automatic differentiation applies the
+  chain rule to every operation):
+  - `d(Km / S) = -Km / S^2`, and `S^2 = 1e-400` underflows to 0, giving
+    `-Inf`
+  - `d(1 / D) = -dD / D^2`, and `D^2 = 2.5e399` overflows to `Inf`,
+    giving `Inf / Inf = NaN`
+
+At `S = 0` exactly, `Km / 0 = Inf`, the value is still `vmax / Inf = 0`,
+and the derivative is again `NaN`.
+
+Difference quotients do not see this, because they only use values. It
+shows up as soon as a Jacobian comes from automatic differentiation,
+e.g. a `jac` function for `ida()` / `cvode()` built with `jacobian()`.
+
+## What ast2ast reports
+
+``` r
+f <- function(S) {
+  argtypes(S |> type(vec(double)))
+  rate <- function(s) {
+    argtypes(s |> type(vec(double)))
+    returntype(vec(double))
+    vmax <- 2
+    Km <- 0.5
+    return(vmax / (1 + Km / s))
+  }
+  return(jacobian(rate, S))
+}
+fcpp <- ast2ast::translate(f)
+fcpp(c(1e-200, 0.3))
+```
+
+    Error: In 'return(vmax/(1 + Km/s))': jacobian: d f[1] / d x[1] is not finite,
+    although f[1] is. The first non-finite derivative appears in
+    'return(vmax/(1 + Km/s))'. Typical cause: a division by a (nearly) zero state,
+    e.g. vmax / (1 + K / c); the same value as vmax * c / (c + K) has a finite
+    derivative.
+
+The check runs when a Jacobian contains a non-finite entry while the
+function value is finite: one extra sweep finds the first line where a
+derivative stops being finite. If the function value itself is `NaN`,
+the Jacobian is `NaN` too and no error is raised, as in R.
+
+## The fix: multiply through
+
+Multiply numerator and denominator by the state that sits in the inner
+denominator:
+
+``` r
+return(vmax * s / (Km + s))
+```
+
+The value is the same, and `S` now only appears multiplied, so nothing
+becomes huge: at `S = 1e-200` and at `S = 0` the derivative is just
+`vmax / Km`.
+
+         [,1]   [,2]
+    [1,]    4 0.0000
+    [2,]    0 1.5625
+
+## Rule of thumb
+
+> If a state sits in the denominator of a denominator, multiply
+> numerator and denominator by that state.
+
+With several substrates, multiply by all of them:
+
+``` r
+# vmax / (1 + K1 / a + K2 / b)
+vmax * a * b / (a * b + K1 * b + K2 * a)
+
+# vmax / (1 + K1 / a + K2 / b + K1 * K2 / (a * b))   (random-order bi-substrate)
+vmax * a * b / (a * b + K1 * b + K2 * a + K1 * K2)
+```
+
+The multiplied-through form is usually the textbook form anyway; the
+form with the double fraction tends to come from code that was written
+for values only.

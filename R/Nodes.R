@@ -1507,6 +1507,8 @@ new_type_node <- R6::R6Class(
     # codegen'd into the translated .cpp's own anonymous namespace --
     # references to the type name need the etr:: qualifier.
     part_of_etr = FALSE,
+    # builtin struct which carries derivatives: etr::name<ETR_REAL>
+    scalar_template = FALSE,
     read_only = FALSE,
     r_transferable = TRUE,
     initialize = function(name) {
@@ -1637,7 +1639,7 @@ new_type_node <- R6::R6Class(
     },
     stringify = function(indent = "") {
       if (isTRUE(self$part_of_etr)) {
-        return(paste0("etr::", self$name))
+        return(paste0("etr::", self$name, if (self$scalar_template) paste0("<", SCALAR_CPP, ">")))
       }
       paste0(self$name, "<", SCALAR_CPP, ">")
     },

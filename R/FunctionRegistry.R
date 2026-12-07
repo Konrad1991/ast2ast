@@ -2436,8 +2436,7 @@ function_registry_global$add(
       compare_types_passed_to_fn(node, args_to_f[[2L]], node$args[[5L]]$internal_type)
     }
   },
- group = "function_node", cpp_name = "etr::uniroot", deriv_possible = FALSE,
- valid_fn_context = TRUE
+ group = "function_node", cpp_name = "etr::uniroot", valid_fn_context = TRUE
 )
 # optional jac argument of cvode / ida. kinds per jac argument: scalar
 # (double), vec / mat (borrowed double), params (same type as the solver's)

@@ -664,6 +664,7 @@ make_known_types <- function(types_fct, r_fct, real_type) {
   for (nm in names(known_types)) {
     if (inherits(known_types[[nm]], "new_type_node")) {
       known_types[[nm]]$part_of_etr <- TRUE
+      known_types[[nm]]$scalar_template <- nm == "uniroot_result"
       if (nm %in% random_types) {
         known_types[[nm]]$read_only <- TRUE
         known_types[[nm]]$r_transferable <- FALSE
