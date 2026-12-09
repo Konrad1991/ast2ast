@@ -282,6 +282,69 @@ BEGIN_RCPP
     return R_NilValue;
 END_RCPP
 }
+// test_lbfgsb_core_maxit
+void test_lbfgsb_core_maxit();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_maxit() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_maxit();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_start_outside_bounds
+void test_lbfgsb_core_start_outside_bounds();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_start_outside_bounds() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_start_outside_bounds();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_gradient_zero_at_start
+void test_lbfgsb_core_gradient_zero_at_start();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_gradient_zero_at_start() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_gradient_zero_at_start();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_non_finite
+void test_lbfgsb_core_non_finite();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_non_finite() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_non_finite();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_line_search_fails
+void test_lbfgsb_core_line_search_fails();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_line_search_fails() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_line_search_fails();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_memory_reset
+void test_lbfgsb_core_memory_reset();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_memory_reset() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_memory_reset();
+    return R_NilValue;
+END_RCPP
+}
+// test_lbfgsb_core_subspace_fallback
+void test_lbfgsb_core_subspace_fallback();
+RcppExport SEXP _ast2ast_test_lbfgsb_core_subspace_fallback() {
+BEGIN_RCPP
+    Rcpp::RNGScope rcpp_rngScope_gen;
+    test_lbfgsb_core_subspace_fallback();
+    return R_NilValue;
+END_RCPP
+}
 // test_nnls
 void test_nnls();
 RcppExport SEXP _ast2ast_test_nnls() {
@@ -378,6 +441,13 @@ static const R_CallMethodDef CallEntries[] = {
     {"_ast2ast_test_lbfgsb_bounds", (DL_FUNC) &_ast2ast_test_lbfgsb_bounds, 0},
     {"_ast2ast_test_lbfgsb_rosenbrock", (DL_FUNC) &_ast2ast_test_lbfgsb_rosenbrock, 0},
     {"_ast2ast_test_lbfgsb_bound_length_error", (DL_FUNC) &_ast2ast_test_lbfgsb_bound_length_error, 0},
+    {"_ast2ast_test_lbfgsb_core_maxit", (DL_FUNC) &_ast2ast_test_lbfgsb_core_maxit, 0},
+    {"_ast2ast_test_lbfgsb_core_start_outside_bounds", (DL_FUNC) &_ast2ast_test_lbfgsb_core_start_outside_bounds, 0},
+    {"_ast2ast_test_lbfgsb_core_gradient_zero_at_start", (DL_FUNC) &_ast2ast_test_lbfgsb_core_gradient_zero_at_start, 0},
+    {"_ast2ast_test_lbfgsb_core_non_finite", (DL_FUNC) &_ast2ast_test_lbfgsb_core_non_finite, 0},
+    {"_ast2ast_test_lbfgsb_core_line_search_fails", (DL_FUNC) &_ast2ast_test_lbfgsb_core_line_search_fails, 0},
+    {"_ast2ast_test_lbfgsb_core_memory_reset", (DL_FUNC) &_ast2ast_test_lbfgsb_core_memory_reset, 0},
+    {"_ast2ast_test_lbfgsb_core_subspace_fallback", (DL_FUNC) &_ast2ast_test_lbfgsb_core_subspace_fallback, 0},
     {"_ast2ast_test_nnls", (DL_FUNC) &_ast2ast_test_nnls, 0},
     {"_ast2ast_test_pmap_warnings", (DL_FUNC) &_ast2ast_test_pmap_warnings, 1},
     {"_ast2ast_test_scalars", (DL_FUNC) &_ast2ast_test_scalars, 0},

@@ -121,6 +121,34 @@ test_lbfgsb_bound_length_error <- function() {
     invisible(.Call(`_ast2ast_test_lbfgsb_bound_length_error`))
 }
 
+test_lbfgsb_core_maxit <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_maxit`))
+}
+
+test_lbfgsb_core_start_outside_bounds <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_start_outside_bounds`))
+}
+
+test_lbfgsb_core_gradient_zero_at_start <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_gradient_zero_at_start`))
+}
+
+test_lbfgsb_core_non_finite <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_non_finite`))
+}
+
+test_lbfgsb_core_line_search_fails <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_line_search_fails`))
+}
+
+test_lbfgsb_core_memory_reset <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_memory_reset`))
+}
+
+test_lbfgsb_core_subspace_fallback <- function() {
+    invisible(.Call(`_ast2ast_test_lbfgsb_core_subspace_fallback`))
+}
+
 test_nnls <- function() {
     invisible(.Call(`_ast2ast_test_nnls`))
 }
