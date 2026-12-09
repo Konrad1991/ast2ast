@@ -15,6 +15,8 @@ library(ast2ast)
 #   6  (warnings inside the workers: C++ test, test_cpp_code.R)
 #   7  error inside a worker
 #   8  map with the same f (parity reference)
+#   9  lbfgsb inside the worker
+#  10  lbfgsb inside a fn called by the worker
 
 types_point <- function() {
   new_type(Point, slots(x |> type(double), y |> type(double)))
@@ -85,6 +87,41 @@ TU <- function(test, a, b, s, nc) {
       { return(av * bv + sin(av)) }
     )
     return(map(g8, a, b))
+  } else if (test == 9L) {
+    loss9 <- fn(
+      argtypes(v |> type(vec(double)), t |> type(double)),
+      return(double),
+      { return((v[[1]] - t) * (v[[1]] - t) + (v[[2]] + t) * (v[[2]] + t)) }
+    )
+    g9 <- fn(
+      argtypes(av |> type(double)),
+      return(vec(double)),
+      {
+        r <- lbfgsb(loss9, c(0, 0), -10, 10, 100L, 1e7, 0, 5L, av)
+        return(r$par)
+      }
+    )
+    return(pmap(g9, nc, a))
+  } else if (test == 10L) {
+    loss10 <- fn(
+      argtypes(v |> type(vec(double))),
+      return(double),
+      { return((v[[1]] - 1) * (v[[1]] - 1) + 2) }
+    )
+    g10 <- fn(
+      argtypes(av |> type(double)),
+      return(double),
+      {
+        r <- lbfgsb(loss10, c(av), c(-10), c(10), 100L, 1e7, 0, 5L)
+        return(r$value)
+      }
+    )
+    h10 <- fn(
+      argtypes(av |> type(double)),
+      return(double),
+      { return(g10(av) + 1) }
+    )
+    return(pmap(h10, nc, a))
   } else {
     return(a)
   }
@@ -135,6 +172,16 @@ expect_error(fcpp(7L, a_big, b_big, 0.0, 4L), pattern = "v[[3L]]", fixed = TRUE)
 # --- 8. length mismatch between data args -> runtime error ----------------------
 expect_error(fcpp(1L, c(1, 2, 3), c(1, 2), 0.0, 2L), pattern = "length mismatch")
 
+# --- 9. lbfgsb in the workers: minimiser of (v1 - t)^2 + (v2 + t)^2 is (t, -t) --
+t_big <- seq(-5, 5, length.out = 200)
+got <- fcpp(9L, t_big, t_big, 0.0, 4L)
+expect_equal(dim(got), c(2L, length(t_big)))
+expect_equivalent(got, rbind(t_big, -t_big), tolerance = 1e-5)
+expect_identical(got, fcpp(9L, t_big, t_big, 0.0, 1L))
+
+# --- 10. lbfgsb through a fn called by the worker ---------------------------
+expect_equal(c(fcpp(10L, t_big, t_big, 0.0, 4L)), rep(3, length(t_big)), tolerance = 1e-8)
+
 # --- translate-time errors -----------------------------------------------------
 f_few <- function(a) {
   argtypes(a |> type(vec(double)))
@@ -166,49 +213,3 @@ f_ad <- function(a) {
 }
 expect_error(translate(f_ad, derivative = "forward", getsource = TRUE),
   pattern = "pmap does not support automatic differentiation")
-
-# thread_safe = FALSE builtin (lbfgsb), directly and through a called fn
-f_unsafe <- function(a) {
-  argtypes(a |> type(vec(double)))
-  loss <- fn(
-    argtypes(v |> type(vec(double))),
-    return(double),
-    { return((v[[1]] - 1) * (v[[1]] - 1)) }
-  )
-  g <- fn(
-    argtypes(av |> type(double)),
-    return(double),
-    {
-      r <- lbfgsb(loss, c(av), c(-10), c(10), 100L, 1e7, 0, 5L)
-      return(r$value)
-    }
-  )
-  return(pmap(g, 2L, a))
-}
-expect_error(translate(f_unsafe, getsource = TRUE),
-  pattern = "calls 'lbfgsb', which cannot run in parallel")
-
-f_unsafe_nested <- function(a) {
-  argtypes(a |> type(vec(double)))
-  loss <- fn(
-    argtypes(v |> type(vec(double))),
-    return(double),
-    { return((v[[1]] - 1) * (v[[1]] - 1)) }
-  )
-  g <- fn(
-    argtypes(av |> type(double)),
-    return(double),
-    {
-      r <- lbfgsb(loss, c(av), c(-10), c(10), 100L, 1e7, 0, 5L)
-      return(r$value)
-    }
-  )
-  h <- fn(
-    argtypes(av |> type(double)),
-    return(double),
-    { return(g(av) + 1) }
-  )
-  return(pmap(h, 2L, a))
-}
-expect_error(translate(f_unsafe_nested, getsource = TRUE),
-  pattern = "calls 'lbfgsb', which cannot run in parallel")

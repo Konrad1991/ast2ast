@@ -7,7 +7,7 @@ library(ast2ast)
 if (!at_home()) exit_file("slow: optimizer compiles; runs at home / CI only")
 
 # lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm): bound-constrained
-# L-BFGS-B via R's own C routine. f: fn() taking a double vector, returning a
+# L-BFGS-B (own C++ implementation). f: fn() taking a double vector, returning a
 # scalar double; its gradient comes from etr::jacobian (forward or reverse).
 # Every case is checked against stats::optim(method = "L-BFGS-B") on the exact
 # same problem -- same bounds, same factr/pgtol/lmm/maxit (which are optim's

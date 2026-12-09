@@ -3647,7 +3647,8 @@ function_registry_global$add(
   docu = paste0(
     "lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm)\n",
     "lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm, data)\n",
-    "Bound-constrained L-BFGS-B via R's own C routine. f: fn() taking a double ",
+    "Bound-constrained L-BFGS-B (own C++ implementation, same arguments and ",
+    "convergence codes as optim(method = \"L-BFGS-B\"); usable in pmap). f: fn() taking a double ",
     "vector and returning a scalar double. Under translate(derivative = \"forward\" ",
     "or \"reverse\") the gradient is exact (via jacobian); otherwise it is a ",
     "central-difference approximation.\n",
@@ -3751,8 +3752,7 @@ function_registry_global$add(
       compare_types_passed_to_fn(node, args_to_f[[2L]], node$args[[9L]]$internal_type)
     }
   },
- group = "function_node", cpp_name = "etr::lbfgsb", valid_fn_context = TRUE,
- thread_safe = FALSE
+ group = "function_node", cpp_name = "etr::lbfgsb", valid_fn_context = TRUE
 )
 function_registry_global$add(
   name = "pso", num_args = c(8, 9), arg_names = c(NA, NA, NA, NA, NA, NA, NA, NA, NA),

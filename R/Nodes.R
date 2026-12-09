@@ -1593,10 +1593,15 @@ new_type_node <- R6::R6Class(
         SCALAR_CPP, self$name, self$name, SCALAR_CPP,
         paste0(fields, " = o.", fields, ";", collapse = " "))
     },
+    create_visit_ad_leaves = function() {
+      fields <- vapply(self$slots, function(s) s$get_name(), character(1L))
+      paste0("\ttemplate<typename F>\n\tvoid visit_ad_leaves(F& f) { ",
+        paste0("etr::visit_ad_leaves(", fields, ", f);", collapse = " "), " }\n")
+    },
     define_type = function() {
       ctr <- paste0(self$create_constructor_SEXP(), self$create_constructor_converting())
       cast <- self$create_cast_to_SEXP()
-      special <- self$create_special_member_functions()
+      special <- paste0(self$create_special_member_functions(), self$create_visit_ad_leaves())
       ts <- lapply(self$slots, function(s) {
         if (inherits(s, "new_type_node")) {
           paste0("\t", s$stringify(""), " ", s$get_name(), ";")

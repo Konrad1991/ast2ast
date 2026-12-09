@@ -229,6 +229,9 @@ struct uniroot_result{
   uniroot_result(const uniroot_result<Other>& o) :
     root(o.root), f_root(o.f_root), iter(o.iter), estim_prec(o.estim_prec) {}
 
+  template<typename F>
+  void visit_ad_leaves(F& f) { etr::visit_ad_leaves(root, f); }
+
   static uniroot_result NA() {
     uniroot_result r;
     r.root = T::NA();

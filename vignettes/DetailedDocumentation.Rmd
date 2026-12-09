@@ -406,8 +406,7 @@ These take an inner function (`fn`) as their first argument.
 * `pmap(f, ncores, x, ...)` -- like `map`, but the elements are processed in
   parallel on `ncores` threads (a scalar int or double, clamped to the number
   of available cores). The result is identical to `map`. Warnings raised
-  inside `f` are reported in element order. `f` may not call functions that
-  use the R API internally (currently `lbfgsb`), and `pmap` is not available
+  inside `f` are reported in element order. `pmap` is not available
   with `derivative = "forward"` / `"reverse"`. Parallelism pays off when each
   call of `f` does a substantial amount of work.
 * `Reduce(f, x)` -- left fold seeded with `x[[1]]`; `f` is `fn(acc, elem) -> acc`
@@ -464,7 +463,8 @@ fcpp(1:5)
   double vector) evaluated at `x`. Requires `derivative = "forward"` or
   `"reverse"`.
 * `lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm[, data])` --
-  bound-constrained L-BFGS-B via R's own C routine. `f` maps a double vector to a
+  bound-constrained L-BFGS-B (own C++ implementation, same arguments and
+  convergence codes as `optim(method = "L-BFGS-B")`). `f` maps a double vector to a
   scalar double. Under `derivative = "forward"` / `"reverse"` the gradient is
   exact (computed with `jacobian`); otherwise it is a central-difference
   approximation. Returns a struct with `$par`, `$value`, `$convergence`,

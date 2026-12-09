@@ -229,7 +229,8 @@ translate(
     to R as a \code{Matrix::dgCMatrix} (package \pkg{Matrix} has to be installed).
     \itemize{
       \item \code{lbfgsb(f, x, lower, upper, maxit, factr, pgtol, lmm[, data])}:
-        bound-constrained L-BFGS-B via R's own C routine. \code{f} maps a double
+        bound-constrained L-BFGS-B (own C++ implementation, same arguments and
+        convergence codes as \code{optim(method = "L-BFGS-B")}). \code{f} maps a double
         vector to a scalar double. Under \code{derivative = "forward"}/\code{"reverse"}
         the gradient is exact (via \code{jacobian}); otherwise it is a
         central-difference approximation. Returns a struct with \code{$par},
