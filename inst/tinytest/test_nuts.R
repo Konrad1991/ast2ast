@@ -176,4 +176,4 @@ calls_lbfgsb <- function(theta0) {
   }
   nuts(log_post, theta0, 100L, 100L, 1L, 1L)
 }
-expect_error(ast2ast::translate(calls_lbfgsb), "cannot run in parallel")
+expect_error(ast2ast::translate(calls_lbfgsb), "nuts cannot be used when f \\(or a fn it uses\\) calls lbfgsb")

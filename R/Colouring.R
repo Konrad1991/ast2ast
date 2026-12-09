@@ -639,6 +639,11 @@ check_runtime_colouring <- function(f_arg, vars_list) {
 # (ReverseDouble for the runtime pattern, Dual in a plain double translation)
 ad_only_fcts <- c("seed", "unseed", "get_dot", "deriv")
 
+# NOTE: lbfgsb clears the tape and returns plain doubles: inside a function
+# that is differentiated (nuts, gradient, hessian, ...) the gradient would be
+# silently wrong. Remove once lbfgsb is differentiable (implicit function theorem).
+not_differentiable_fcts <- c("lbfgsb")
+
 ode_solvers <- c("cvode", "ida")
 
 has_borrow_args <- function(fn) {
